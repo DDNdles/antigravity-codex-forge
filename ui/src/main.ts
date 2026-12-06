@@ -569,8 +569,7 @@ class CodexForgeApp {
 
   // Persistent UI state
   private infoOpen = false;
-  private sidebarOpen = false;
-  private subagentsExpanded = true;
+  private sessionsMenuOpen = false;
   private hostLocale = typeof navigator !== "undefined" ? navigator.language || "zh-CN" : "zh-CN";
   private workspaceCwd = "";
   private draftCwd = "";
@@ -714,9 +713,6 @@ class CodexForgeApp {
       this.canSendMessage = Boolean(caps?.message);
       this.canOpenLinks = Boolean(caps?.openLinks);
       this.isGlobalSurface = !this.canSendMessage && !dims?.maxHeight;
-      if (this.isGlobalSurface && window.innerWidth >= 740) {
-        this.sidebarOpen = true;
-      }
     } catch {
       const dark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
       document.documentElement.dataset.theme = dark ? "dark" : "light";
@@ -770,7 +766,7 @@ class CodexForgeApp {
     const epoch = this.pollEpoch;
     try {
       if (this.forceEmptyNewChat && !includeRuns) return;
-      const needRuns = includeRuns || this.isGlobalSurface || this.sidebarOpen || this.runs.length === 0;
+      const needRuns = includeRuns || this.isGlobalSurface || this.sessionsMenuOpen || this.runs.length === 0;
       const resp = await this.app.callServerTool({
         name: "forge_app_state",
         arguments: {
@@ -876,8 +872,8 @@ class CodexForgeApp {
       return;
     }
     this.ensurePanelShell();
-    this.patchSidebar();
     this.patchHeader();
+    this.patchSessionsPopover();
     this.patchInfoDrawer();
     this.patchPanelTrajectory();
     this.patchPendingApprovals();
@@ -999,19 +995,9 @@ class CodexForgeApp {
 
     this.root.innerHTML = `
       <div class="ag-shell">
-        <aside class="ag-sidebar ${this.sidebarOpen ? "" : "is-hidden"}" id="ag-sidebar">
-          <div class="ag-sidebar-head">
-            <span>Codex Forge</span>
-            <div class="ag-sidebar-head-actions">
-              <button type="button" class="ag-icon-btn" id="ag-new-chat-sidebar" title="New conversation">${icons.plus(14)}</button>
-              <button type="button" class="ag-icon-btn" id="ag-sidebar-close" title="Hide sidebar">${icons.sidebar(14)}</button>
-            </div>
-          </div>
-          <div class="ag-sidebar-list" id="ag-sidebar-list"></div>
-        </aside>
-
         <div class="ag-main">
           <header class="ag-header" id="ag-header"></header>
+          <div class="ag-sessions-pop-host" id="ag-sessions-pop-host"></div>
 
           <div class="ag-drawer-wrap" id="ag-info-wrap">
             <div class="ag-accordion-body" id="ag-info-acc">
@@ -1096,14 +1082,12 @@ class CodexForgeApp {
       this.scrollToBottom(true);
     });
 
-    document.getElementById("ag-sidebar-close")?.addEventListener("click", () => {
-      this.sidebarOpen = false;
-      document.getElementById("ag-sidebar")?.classList.add("is-hidden");
-    });
-
-    document.getElementById("ag-new-chat-sidebar")?.addEventListener("click", () => this.startNewChatDraft());
-
     const toggleMenu = (which: "plus" | "model" | "perms" | "ctx") => {
+      if (this.sessionsMenuOpen) {
+        this.sessionsMenuOpen = false;
+        this.patchHeader();
+        this.patchSessionsPopover();
+      }
       this.openMenu = this.openMenu === which ? "none" : which;
       this.modelSubmenuId = null;
       this.renderPopover();
@@ -1113,9 +1097,16 @@ class CodexForgeApp {
     document.getElementById("ag-sandbox-label")?.addEventListener("click", () => toggleMenu("perms"));
     document.getElementById("ag-ctx-ring")?.addEventListener("click", () => toggleMenu("ctx"));
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && this.openMenu !== "none") {
-        this.openMenu = "none";
-        this.renderPopover();
+      if (e.key === "Escape") {
+        if (this.openMenu !== "none") {
+          this.openMenu = "none";
+          this.renderPopover();
+        }
+        if (this.sessionsMenuOpen) {
+          this.sessionsMenuOpen = false;
+          this.patchHeader();
+          this.patchSessionsPopover();
+        }
       }
     });
 
@@ -1168,6 +1159,16 @@ class CodexForgeApp {
         this.openMenu = "none";
         this.modelSubmenuId = null;
         this.renderPopover();
+      }
+
+      if (
+        this.sessionsMenuOpen &&
+        !target.closest("#ag-sessions-pop-host") &&
+        !target.closest("#ag-sessions-trigger")
+      ) {
+        this.sessionsMenuOpen = false;
+        this.patchHeader();
+        this.patchSessionsPopover();
       }
 
       const linkEl = target.closest<HTMLElement>("[data-open-link]");
@@ -1287,23 +1288,34 @@ class CodexForgeApp {
         return;
       }
 
-      const subToggle = target.closest<HTMLElement>("[data-toggle-subagents]");
-      if (subToggle) {
-        this.subagentsExpanded = !this.subagentsExpanded;
-        this.patchSidebar();
-        return;
-      }
-
       const runBtn = target.closest<HTMLElement>("[data-select-run]");
       if (runBtn) {
         const rid = runBtn.dataset.selectRun || "";
+        this.sessionsMenuOpen = false;
+        this.patchHeader();
+        this.patchSessionsPopover();
         if (rid && (rid !== this.activeRunId || this.forceEmptyNewChat)) {
           this.switchRun(rid, true);
         }
-        if (window.innerWidth <= 680) {
-          this.sidebarOpen = false;
-          document.getElementById("ag-sidebar")?.classList.add("is-hidden");
+        return;
+      }
+
+      if (target.closest("[data-new-chat]") || target.closest("#ag-new-chat-header")) {
+        this.sessionsMenuOpen = false;
+        this.startNewChatDraft();
+        return;
+      }
+
+      if (target.closest("#ag-sessions-trigger")) {
+        this.sessionsMenuOpen = !this.sessionsMenuOpen;
+        if (this.sessionsMenuOpen && this.openMenu !== "none") {
+          this.openMenu = "none";
+          this.modelSubmenuId = null;
+          this.renderPopover();
         }
+        this.patchHeader();
+        this.patchSessionsPopover();
+        if (this.sessionsMenuOpen) void this.pollNow(true, 0);
         return;
       }
 
@@ -1311,12 +1323,6 @@ class CodexForgeApp {
         this.infoOpen = !this.infoOpen;
         this.patchHeader();
         this.patchInfoDrawer();
-        return;
-      }
-      if (target.closest("#ag-sidebar-toggle")) {
-        this.sidebarOpen = !this.sidebarOpen;
-        document.getElementById("ag-sidebar")?.classList.toggle("is-hidden", !this.sidebarOpen);
-        if (this.sidebarOpen) void this.pollNow(true, 0);
         return;
       }
     });
@@ -1791,12 +1797,19 @@ class CodexForgeApp {
   }
 
   // ---------------------------------------------------------------------------
-  // Sidebar, Minimal Header & Drawers
+  // Native Header, Session Switcher Popover & Drawers
   // ---------------------------------------------------------------------------
 
-  private patchSidebar(): void {
-    const listEl = document.getElementById("ag-sidebar-list");
-    if (!listEl) return;
+  private patchSessionsPopover(): void {
+    const host = document.getElementById("ag-sessions-pop-host");
+    if (!host) return;
+    if (!this.sessionsMenuOpen) {
+      if (host.innerHTML) {
+        host.innerHTML = "";
+        host.dataset.sig = "";
+      }
+      return;
+    }
 
     const count = this.runs.length;
     const rowsHtml =
@@ -1815,26 +1828,31 @@ class CodexForgeApp {
                       ? `<span class="ag-subagent-ico">${icons.checkCircleMono(16)}</span>`
                       : `<span class="ag-subagent-ring"></span>`;
               return `
-                <button type="button" class="ag-run-item ${selected ? "is-selected" : ""}" data-select-run="${escapeHtml(item.run_id)}" title="${escapeHtml(item.title || item.run_id)}">
+                <button type="button" class="ag-run-item ${selected ? "is-selected" : ""}" role="menuitem" data-select-run="${escapeHtml(item.run_id)}" title="${escapeHtml(item.title || item.run_id)}">
                   ${statusIco}
                   <span class="ag-run-item-title">${escapeHtml(item.title || item.run_id)}</span>
+                  ${selected ? `<span class="ag-overlay-check">${icons.check(14)}</span>` : ""}
                 </button>`;
             })
             .join("");
 
     const html = `
-      <div class="ag-subagents-section ${this.subagentsExpanded ? "is-open" : ""}">
-        <button type="button" class="ag-subagents-head" data-toggle-subagents="1" aria-expanded="${this.subagentsExpanded}">
-          <span class="ag-subagents-label">Subagents</span>
-          <span class="ag-subagents-count">${count}</span>
-          <span class="ag-subagents-chev">${icons.chevronDown(14)}</span>
-        </button>
-        ${this.subagentsExpanded ? `<div class="ag-subagents-items">${rowsHtml}</div>` : ""}
+      <div class="ag-popover ag-pop-sessions" role="menu" aria-label="Subagents">
+        <div class="ag-sessions-pop-head">
+          <div class="ag-sessions-pop-title">
+            <span>Subagents</span>
+            <span class="ag-subagents-count">${count}</span>
+          </div>
+          <button type="button" class="ag-sessions-new-btn" data-new-chat="1" title="New Codex subagent">
+            ${icons.plus(13)}<span>New</span>
+          </button>
+        </div>
+        <div class="ag-sessions-pop-list">${rowsHtml}</div>
       </div>`;
 
-    if (listEl.dataset.sig !== html) {
-      listEl.dataset.sig = html;
-      listEl.innerHTML = html;
+    if (host.dataset.sig !== html) {
+      host.dataset.sig = html;
+      host.innerHTML = html;
     }
   }
 
@@ -1905,14 +1923,21 @@ class CodexForgeApp {
     const hdr = document.getElementById("ag-header");
     if (!hdr) return;
 
+    const count = this.runs.length;
     if (!this.run) {
-      const sig = `empty`;
+      const sig = `empty|${this.sessionsMenuOpen ? 1 : 0}|${count}`;
       if (hdr.dataset.sig === sig) return;
       hdr.dataset.sig = sig;
       hdr.innerHTML = `
         <div class="ag-header-left">
-          <button type="button" class="ag-icon-btn" id="ag-sidebar-toggle" title="Sessions">${icons.sidebar(14)}</button>
-          <span class="ag-title">Codex Forge</span>
+          <button type="button" class="ag-session-trigger ${this.sessionsMenuOpen ? "is-open" : ""}" id="ag-sessions-trigger" aria-expanded="${this.sessionsMenuOpen}" title="Switch subagent">
+            <span class="ag-title">Codex Forge</span>
+            ${count > 0 ? `<span class="ag-subagents-count">${count}</span>` : ""}
+            <span class="ag-session-trigger-chev">${icons.chevronDown(14)}</span>
+          </button>
+        </div>
+        <div class="ag-header-actions">
+          <button type="button" class="ag-icon-btn" id="ag-new-chat-header" title="New conversation">${icons.plus(15)}</button>
         </div>`;
       return;
     }
@@ -1922,14 +1947,16 @@ class CodexForgeApp {
     const nowServer = Date.now() + this.serverOffsetMs;
     const elapsed = r.turn_started_at_ms && isRunning ? formatWorkedDuration(nowServer - r.turn_started_at_ms) : "";
 
-    const sig = `${r.run_id}|${r.title}|${r.status}|${r.active_focus}|${this.infoOpen}`;
+    const sig = `${r.run_id}|${r.title}|${r.status}|${r.active_focus}|${this.infoOpen}|${this.sessionsMenuOpen ? 1 : 0}|${count}`;
     if (hdr.dataset.sig === sig) return;
     hdr.dataset.sig = sig;
 
     hdr.innerHTML = `
       <div class="ag-header-left">
-        <button type="button" class="ag-icon-btn" id="ag-sidebar-toggle" title="Sessions">${icons.sidebar(14)}</button>
-        <span class="ag-title" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</span>
+        <button type="button" class="ag-session-trigger ${this.sessionsMenuOpen ? "is-open" : ""}" id="ag-sessions-trigger" aria-expanded="${this.sessionsMenuOpen}" title="${escapeHtml(r.title)}">
+          <span class="ag-title">${escapeHtml(r.title)}</span>
+          <span class="ag-session-trigger-chev">${icons.chevronDown(14)}</span>
+        </button>
         ${
           isRunning
             ? `<span class="ag-status-inline">${icons.spinner(12)}${shimmerText(escapeHtml(r.active_focus || "Working…"))}<span class="ag-dur" id="ag-live-elapsed">${elapsed}</span></span>`
@@ -1937,6 +1964,7 @@ class CodexForgeApp {
         }
       </div>
       <div class="ag-header-actions">
+        <button type="button" class="ag-icon-btn" id="ag-new-chat-header" title="New conversation">${icons.plus(15)}</button>
         <button type="button" class="ag-icon-btn ${this.infoOpen ? "is-active" : ""}" id="ag-info-toggle" title="Session details">${icons.info(14)}</button>
       </div>`;
   }
