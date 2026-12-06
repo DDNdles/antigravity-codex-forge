@@ -55,10 +55,11 @@
 | **Lange Jobs & Kontext** | MCP-Timeouts / Log-Flut | Manuelles Kopieren | **`forge_wait_stage`-Fortsetzung + Prüfbeleg + On-Demand-Trace** |
 
 - **Standardmäßig nativer Subagent**: `forge_invoke` verhält sich wie Antigravitys `invoke_subagent` / `send_message` — ohne `run_id` startet ein neuer persistenter Codex-Subagent, mit bestehender `run_id` wird derselbe Thread fortgesetzt. Läufe enden sauber im Status `completed`, ohne erzwungene Rückfragen oder Bewertungs-UI.
-- **Native Composer-Karten am unteren Rand**:
-  - **Modellauswahl**: Liest automatisch `~/.codex/config.toml`, `model_catalog_json` sowie `model/list` von `codex app-server` aus und zeigt **ausschließlich registrierte Codex-Modelle** samt passender Reasoning-Stufe (`None / Low / Medium / High / Extra High / Max / Ultra`).
-  - **Lokale Berechtigungen**: Bildet `Read-only`, `Workspace`, `Auto` und `Full Access` direkt auf echte Codex-Werte für `sandbox` und `approval_policy` ab.
-  - **Kontext hinzufügen (`+`)**: Natives Schnellmenü für `@`-Referenzen und `/`-Befehle.
+- **Header-Sitzungswechsel & Antigravity-Projektsynchronisation**: Über `Codex Forge ⌄` im Kopfbereich lassen sich Subagent-Sitzungen kompakt ohne verschachtelte Seitenleiste wechseln oder neu anlegen; der Startbildschirm liest reale lokale Antigravity-Projekte aus `~/.gemini/config/projects/*.json` samt Live-Suche.
+- **Interaktive Freigaben & native Composer-Karten**:
+  - **Live-`on-request`-Freigaben**: Bei bestätigungspflichtigen Befehlen oder Schreibvorgängen unter `Workspace` / `Read-only` erscheint direkt über dem Eingabefeld eine native `Allow / Deny`-Karte.
+  - **Modell- & Reasoning-Auswahl**: Liest `~/.codex/config.toml`, `model_catalog_json` und `model/list` aus, zeigt **nur registrierte Codex-Modelle** und öffnet per Hover die jeweilige Reasoning-Stufe (`None / Low / Medium / High / Extra High / Max / Ultra`).
+  - **Berechtigungen, Kontext & Themes**: Bildet `Read-only`, `Workspace`, `Auto` und `Full Access` direkt auf Codex `sandbox` und `approval_policy` ab, bietet `+` (`@` / `/`) Kontext-Einfügung sowie vollständige Hell-/Dunkelmodus-Unterstützung mit eingebetteter `Google Sans Flex`-Schrift.
 - **Deterministischer Prüfbeleg (Verification Receipt)**: Nach jedem Durchlauf werden reale Dateigrößen (inkl. Warnung bei 0-Byte- oder fehlenden Dateien), fehlgeschlagene Befehle und verdächtige Fehlerhinweise protokolliert, sodass der Hauptagent präzise verifizieren kann, ohne den Kontext zu überladen.
 
 <img alt="02" src="../assets/route-02.svg" width="100%" />

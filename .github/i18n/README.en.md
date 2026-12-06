@@ -39,7 +39,7 @@
   <img alt="Codex Forge side pane preview" src="../../docs/preview.svg" width="100%" />
 </p>
 
-> **Clean, zero-hack boundary**: Licensed under [MIT](../../LICENSE) with **zero host patching (no `.asar` edits, no CDP injection), a pure Python stdlib backend (0 pip dependencies), and a self-contained single-file HTML UI (0 external CDNs)**. Native subagent delegation is the default behavior; the optional multi-stage 9.5/10 review workflow (`review_preset`) lives strictly at the orchestration layer and adds zero extra UI chrome.
+> **Clean, zero-hack boundary**: Licensed under [MIT](../../LICENSE) with **zero host patching (no `.asar` edits, no CDP injection), a pure Python stdlib backend (0 pip dependencies), and a self-contained single-file HTML UI (0 external CDNs)**. Native subagent delegation is the default behavior; the optional multi-stage 9.5/10 workflow (`codex-forge-workflow`) lives strictly at the orchestration layer and adds zero extra UI chrome.
 
 <img alt="01" src="../assets/route-01.svg" width="100%" />
 
@@ -55,10 +55,11 @@
 | **Long Jobs & Context** | MCP timeouts / log dumps | Manual copy-paste | **`forge_wait_stage` relay + Verification Receipt + on-demand trace** |
 
 - **Native Subagent by Default**: `forge_invoke` mirrors Antigravity's native `invoke_subagent` / `send_message`—omit `run_id` to spawn a fresh persistent Codex subagent, or pass `run_id` to continue the exact same thread. Turns complete cleanly as `completed` with no forced interviews or scoring UI.
-- **Native Bottom Composer Cards**:
-  - **Model Picker**: Automatically reads `~/.codex/config.toml`, configured `model_catalog_json`, and live `codex app-server` `model/list`—showing **only Codex-registered models** with per-model reasoning effort selection (`None / Low / Medium / High / Extra High / Max / Ultra`).
-  - **Local Permissions**: Maps `Read-only`, `Workspace`, `Auto`, and `Full Access` directly to real Codex `sandbox` and `approval_policy` settings.
-  - **Add Context (`+`)**: Native-styled quick insertion for `@` mentions and `/` actions.
+- **Header Session Switcher & Antigravity Project Sync**: Click `Codex Forge ⌄` in the header to switch or create persistent subagent sessions without a nested sidebar; the empty home screen reads your real local Antigravity projects from `~/.gemini/config/projects/*.json` with live search and instant switching.
+- **Interactive Approvals & Native Bottom Composer**:
+  - **Live `on-request` Approvals**: Command and file-write approval requests under `Workspace` / `Read-only` surface an inline `Allow / Deny` card directly above the composer.
+  - **Model & Hover Effort Picker**: Reads `~/.codex/config.toml`, `model_catalog_json`, and live `codex app-server` `model/list`—showing **only Codex-registered models** with a hover flyout for per-model reasoning effort (`None / Low / Medium / High / Extra High / Max / Ultra`).
+  - **Permissions, Context & Themes**: Maps `Read-only`, `Workspace`, `Auto`, and `Full Access` directly to real Codex `sandbox` and `approval_policy`, provides native `+` (`@` / `/`) context insertion, and adapts cleanly to both light and dark Antigravity themes with embedded `Google Sans Flex`.
 - **Deterministic Verification Receipts**: Every turn produces a compact on-disk receipt (real file sizes, empty/missing file flags, failed commands, suspicious clues) so the orchestrator stays accurate without flooding context.
 
 <img alt="02" src="../assets/route-02.svg" width="100%" />

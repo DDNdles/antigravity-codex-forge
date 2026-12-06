@@ -1,12 +1,11 @@
 ---
 name: codex-forge
 description: >-
-  Run local Codex as a native Antigravity subagent via the Codex Forge MCP App
-  plugin (codex-forge_forge), with 1:1 live streaming UI, persistent thread_id
-  reuse, anti-timeout wait continuation, mid-turn steer/interrupt, objective
-  verification receipts, and on-demand trace inspection. Use this for normal
-  Codex subagent delegation; for the full multi-stage workflow with 10-point
-  deduction gating, use the separate `codex-forge-workflow` skill instead.
+  Delegate coding tasks to local Codex as a persistent native Antigravity
+  subagent via codex-forge_forge, with live side-pane streaming, mid-turn steer,
+  and trace inspection. Use for normal Codex subagent tasks; use
+  codex-forge-workflow only when multi-stage 9.5/10 gating is explicitly
+  requested.
 ---
 
 # Codex Forge — Native Codex Subagent

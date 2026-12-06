@@ -55,10 +55,11 @@
 | **Tarefas longas e contexto** | Timeouts MCP / excesso de logs | Copiar e colar manual | **Continuação via `forge_wait_stage` + recibo determinístico + trace sob demanda** |
 
 - **Subagente nativo por padrão**: `forge_invoke` segue o mesmo padrão de `invoke_subagent` / `send_message` — omita `run_id` para iniciar um novo subagente persistente ou informe um `run_id` existente para continuar a mesma thread. Os turnos terminam de forma limpa em `completed`, sem entrevistas obrigatórias nem telas de pontuação.
-- **Cartões nativos no compositor inferior**:
-  - **Seletor de modelos**: Lê automaticamente `~/.codex/config.toml`, `model_catalog_json` e `model/list` do `codex app-server`, exibindo **somente modelos registrados no Codex** e seus níveis de raciocínio (`None / Low / Medium / High / Extra High / Max / Ultra`).
-  - **Permissões locais**: Mapeia `Read-only`, `Workspace`, `Auto` e `Full Access` diretamente para `sandbox` e `approval_policy` reais do Codex.
-  - **Adicionar contexto (`+`)**: Inserção rápida em estilo nativo para menções `@` e comandos `/`.
+- **Seletor de sessões no cabeçalho e sincronização de projetos**: Clique em `Codex Forge ⌄` para alternar ou criar sessões persistentes sem barra lateral aninhada; a tela inicial lê seus projetos reais do Antigravity em `~/.gemini/config/projects/*.json` com busca instantânea.
+- **Aprovações interativas e cartões nativos do compositor**:
+  - **Aprovação `on-request` ao vivo**: Pedidos de confirmação de comandos ou gravações em `Workspace` / `Read-only` exibem um cartão nativo `Allow / Deny` acima do compositor.
+  - **Seletor de modelos e esforço**: Lê `~/.codex/config.toml`, `model_catalog_json` e `model/list`, exibindo **somente modelos registrados no Codex** com submenu ao passar o mouse para o esforço de raciocínio (`None / Low / Medium / High / Extra High / Max / Ultra`).
+  - **Permissões, contexto e temas**: Mapeia `Read-only`, `Workspace`, `Auto` e `Full Access` para `sandbox` e `approval_policy` reais, oferece inserção `+` (`@` / `/`) e suporte completo a temas claro/escuro com fonte `Google Sans Flex` embutida.
 - **Recibo de verificação determinístico (Verification Receipt)**: Cada turno gera um resumo objetivo em disco (tamanho real dos arquivos, alertas de arquivos de 0 B ou ausentes, comandos com código de saída diferente de zero e indícios suspeitos), mantendo o contexto do chat principal enxuto e confiável.
 
 <img alt="02" src="../assets/route-02.svg" width="100%" />

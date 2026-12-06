@@ -55,10 +55,11 @@
 | **Tareas largas y contexto** | Timeouts MCP / volcado de logs | Copiar y pegar a mano | **Relevo con `forge_wait_stage` + recibo de verificación + trace bajo demanda** |
 
 - **Subagente nativo por defecto**: `forge_invoke` replica el comportamiento de `invoke_subagent` / `send_message` de Antigravity — omite `run_id` para iniciar un nuevo subagente persistente o pasa un `run_id` existente para continuar el mismo hilo. Los turnos finalizan limpiamente como `completed`, sin entrevistas forzadas ni paneles de puntuación.
-- **Tarjetas nativas en el compositor inferior**:
-  - **Selector de modelos**: Lee automáticamente `~/.codex/config.toml`, `model_catalog_json` y `model/list` de `codex app-server`, mostrando **solo modelos registrados en Codex** junto con su nivel de razonamiento (`None / Low / Medium / High / Extra High / Max / Ultra`).
-  - **Permisos locales**: Mapea `Read-only`, `Workspace`, `Auto` y `Full Access` directamente a `sandbox` y `approval_policy` reales de Codex.
-  - **Añadir contexto (`+`)**: Acceso rápido con estilo nativo para menciones `@` y acciones `/`.
+- **Selector de sesiones en cabecera y sincronización de proyectos**: Haz clic en `Codex Forge ⌄` para cambiar o crear sesiones persistentes sin barra lateral anidada; la pantalla de inicio lee tus proyectos reales de Antigravity desde `~/.gemini/config/projects/*.json` con búsqueda instantánea.
+- **Aprobaciones interactivas y tarjetas nativas del compositor**:
+  - **Aprobación `on-request` en vivo**: Las solicitudes de confirmación de comandos o escritura en `Workspace` / `Read-only` muestran una tarjeta nativa `Allow / Deny` justo encima del compositor.
+  - **Selector de modelos y esfuerzo**: Lee `~/.codex/config.toml`, `model_catalog_json` y `model/list` de `codex app-server`, mostrando **solo modelos registrados en Codex** con submenú desplegable al pasar el cursor para el esfuerzo (`None / Low / Medium / High / Extra High / Max / Ultra`).
+  - **Permisos, contexto y temas**: Mapea `Read-only`, `Workspace`, `Auto` y `Full Access` a `sandbox` y `approval_policy` reales, incluye inserción `+` (`@` / `/`) y soporte completo para temas claro/oscuro con fuente `Google Sans Flex` integrada.
 - **Recibo de verificación determinista (Verification Receipt)**: Al terminar cada turno genera un resumen objetivo con tamaños reales en disco (marcando archivos vacíos de 0 B o ausentes), comandos fallidos y pistas sospechosas, evitando saturar el contexto del chat principal.
 
 <img alt="02" src="../assets/route-02.svg" width="100%" />

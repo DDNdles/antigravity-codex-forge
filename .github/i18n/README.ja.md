@@ -55,10 +55,11 @@
 | **長時間タスクと文脈制御** | MCP タイムアウト・ログ肥大化 | 手動コピー＆ペースト | **`forge_wait_stage` 継続待機 + 検証レシート + オンデマンド Trace 調査** |
 
 - **デフォルトはネイティブサブエージェント動作**：`forge_invoke` は Antigravity 標準の `invoke_subagent` / `send_message` と同じ操作感を提供し、`run_id` を省略すれば新規起動、指定すれば同一 `thread_id` で継続します。ターン終了時は強制インタビューや採点 UI なしで素直に `completed` になります。
-- **ネイティブ準拠の下部コンポーザーカード**：
-  - **モデル選択**：`~/.codex/config.toml`、`model_catalog_json`、および `codex app-server` の `model/list` を自動読み込みし、**Codex 登録済みモデルのみ**を表示。モデルごとの思考強度（`None / Low / Medium / High / Extra High / Max / Ultra`）も切り替え可能です。
-  - **ローカル権限**：`Read-only` / `Workspace` / `Auto` / `Full Access` の 4 段階を実際の Codex `sandbox` と `approval_policy` にそのまま反映します。
-  - **コンテキスト追加（`+`）**：Antigravity ネイティブ風の `@` / `/` クイック挿入に対応。
+- **ヘッダーセッション切替と Antigravity プロジェクト同期**：ヘッダー左上の `Codex Forge ⌄` ポップオーバーからネストされたサイドバーなしで複数セッションを切替・新規作成可能。空のホーム画面は `~/.gemini/config/projects/*.json` からローカルの Antigravity プロジェクトを自動読み込みし、検索・切替に対応します。
+- **リアルタイム承認カードとネイティブ下部コンポーザー**：
+  - **対話式 `on-request` 承認**：`Workspace` / `Read-only` 権限で承認が必要なコマンドや変更が発生すると、コンポーザー上部に `Allow / Deny` 承認カードを即時表示します。
+  - **モデル＆思考強度ピッカー**：`~/.codex/config.toml`、`model_catalog_json`、および `codex app-server` の `model/list` を自動読み込みし、**Codex 登録済みモデルのみ**を表示。ホバーメニューでモデルごとの思考強度（`None / Low / Medium / High / Extra High / Max / Ultra`）を切り替えられます。
+  - **ローカル権限・コンテキスト・テーマ**：`Read-only` / `Workspace` / `Auto` / `Full Access` を Codex の実 `sandbox` と `approval_policy` に直結し、`+`（`@` / `/`）挿入やダーク／ライトテーマ・内蔵 `Google Sans Flex` に対応します。
 - **決定的な検証レシート（Verification Receipt）**：各ターン終了時に変更ファイルの実サイズ（0 バイトや欠損ファイルの警告付き）、終了コード非ゼロのコマンド、不審なエラー手がかりを自動集計。オーケストレーターは必要な時だけ Trace や Diff を参照でき、メイン会話のコンテキスト肥大化を防ぎます。
 
 <img alt="02" src="../assets/route-02.svg" width="100%" />

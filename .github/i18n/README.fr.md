@@ -55,10 +55,11 @@
 | **Tâches longues et contexte** | Timeouts MCP / logs massifs | Copier-coller manuel | **Relais `forge_wait_stage` + reçu de vérification + trace à la demande** |
 
 - **Sous-agent natif par défaut** : `forge_invoke` reprend la sémantique de `invoke_subagent` / `send_message` — omettez `run_id` pour lancer un nouveau sous-agent persistant, ou transmettez un `run_id` existant pour poursuivre le même fil. Les tours se terminent proprement en `completed`, sans entretien imposé ni interface de notation.
-- **Cartes natives en bas du compositeur** :
-  - **Sélecteur de modèles** : Lit automatiquement `~/.codex/config.toml`, `model_catalog_json` et `model/list` de `codex app-server`, en affichant **uniquement les modèles enregistrés dans Codex** ainsi que leur niveau de raisonnement (`None / Low / Medium / High / Extra High / Max / Ultra`).
-  - **Permissions locales** : Relie `Read-only`, `Workspace`, `Auto` et `Full Access` directement aux vrais paramètres `sandbox` et `approval_policy` de Codex.
-  - **Ajouter du contexte (`+`)** : Insertion rapide de style natif pour les références `@` et actions `/`.
+- **Sélecteur de sessions en en-tête et synchronisation de projets** : Cliquez sur `Codex Forge ⌄` pour changer de session ou en créer une nouvelle sans barre latérale imbriquée ; l'écran d'accueil lit automatiquement vos projets Antigravity locaux depuis `~/.gemini/config/projects/*.json` avec recherche instantanée.
+- **Approbations interactives et cartes natives du compositeur** :
+  - **Validation `on-request` en direct** : Les demandes d'autorisation de commandes ou d'écritures en mode `Workspace` / `Read-only` affichent une carte native `Allow / Deny` juste au-dessus du compositeur.
+  - **Sélecteur de modèles et d'effort** : Lit `~/.codex/config.toml`, `model_catalog_json` et `model/list`, en affichant **uniquement les modèles enregistrés dans Codex** avec un sous-menu au survol pour le niveau de raisonnement (`None / Low / Medium / High / Extra High / Max / Ultra`).
+  - **Permissions, contexte et thèmes** : Relie `Read-only`, `Workspace`, `Auto` et `Full Access` aux vrais paramètres `sandbox` et `approval_policy`, propose l'insertion `+` (`@` / `/`) et s'adapte aux thèmes clair et sombre avec la police `Google Sans Flex` intégrée.
 - **Reçu de vérification déterministe (Verification Receipt)** : Chaque tour produit un bilan objectif sur disque (tailles réelles des fichiers, alertes 0 octet ou fichier manquant, commandes en échec et indices suspects) pour vérifier les résultats sans saturer le contexte principal.
 
 <img alt="02" src="../assets/route-02.svg" width="100%" />

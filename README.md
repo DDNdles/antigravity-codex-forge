@@ -39,7 +39,7 @@
   <img alt="Codex Forge 右侧子代理面板预览" src="docs/preview.zh.svg" width="100%" />
 </p>
 
-> **单一职责与纯净边界**：插件采用 [MIT License](LICENSE)，**零宿主侵入（不改 `.asar`、不注入 CDP）、纯 Python 标准库后端（0 第三方 pip 依赖）、单文件自包含前端（0 外链 CDN）**。默认就是纯粹的 Antigravity 原生子代理模式；可选内置的「多阶段 10 分扣分制评审预设（`review_preset`）」仅运行在编排协议层，不新增任何额外前端控件。
+> **单一职责与纯净边界**：插件采用 [MIT License](LICENSE)，**零宿主侵入（不改 `.asar`、不注入 CDP）、纯 Python 标准库后端（0 第三方 pip 依赖）、单文件自包含前端（0 外链 CDN）**。默认就是纯粹的 Antigravity 原生子代理模式；可选内置的「多阶段 10 分扣分制评审工作流（`codex-forge-workflow`）」仅运行在编排协议层，不新增任何额外前端控件。
 
 <img alt="01" src=".github/assets/route-01.svg" width="100%" />
 
@@ -55,10 +55,11 @@
 | **防超时与上下文控制** | 长任务直接 MCP 超时 | 手工复制日志 | **`forge_wait_stage` 接力 + 客观验收回执 + 按需查 Trace** |
 
 - **默认原生子代理模式**：通过 `forge_invoke` 直接拉起或续聊 Codex 子代理（与 Antigravity 原生 `invoke_subagent` / `send_message` 行为一致），回合结束自动置为 `completed`，不做强制访谈、不强拆阶段、不强加评分。
-- **底部原生卡片全适配**：
-  - **模型选择卡片**：自动读取 `~/.codex/config.toml`、本地模型清单（`model_catalog_json`）与 `codex app-server` 的 `model/list`，**仅展示 Codex 已注册模型**，并支持按模型切换对应的思考强度（`None / Low / Medium / High / Extra High / Max / Ultra`）。
-  - **本地权限卡片**：`Read-only` / `Workspace` / `Auto` / `Full Access` 四档直接映射到 Codex 真实的 `sandbox` 与 `approval_policy` 并持久化生效。
-  - **上下文卡片（`+`）**：对齐 Antigravity 原生 `Add Context` 样式，快捷插入 `@` / `/` 引用。
+- **顶部会话切换与 Antigravity 项目同步**：点击左上角 `Codex Forge ⌄` 下拉卡片即可切换或新建持久子代理会话（无冗余嵌套侧边栏）；空白首页自动读取 `~/.gemini/config/projects/*.json` 中的 Antigravity 本地项目，支持搜索、一键切换或脱离项目工作。
+- **实时交互审批与底部原生卡片**：
+  - **交互式审批卡片**：在 `Workspace` / `Read-only` 模式下遇到 `on-request` 命令或文件写入审批时，面板底部直接弹出原生 `Allow / Deny` 确认卡片。
+  - **模型选择卡片**：自动读取 `~/.codex/config.toml`、`model_catalog_json` 与 `codex app-server` 的 `model/list`，**仅展示 Codex 已注册模型**，并支持悬停二级菜单切换对应思考强度（`None / Low / Medium / High / Extra High / Max / Ultra`）。
+  - **本地权限与上下文**：`Read-only` / `Workspace` / `Auto` / `Full Access` 直接映射 Codex 真实 `sandbox` 与 `approval_policy`；`+` 对齐原生 `Add Context` 快捷插入 `@` / `/`；完整适配深浅色主题与内嵌 `Google Sans Flex` 字体。
 - **客观验收回执（Verification Receipt）**：每次回合结束自动落盘真实磁盘文件大小（标注 0 字节或缺失异常）、非零退出码命令以及可疑线索扫描结果；主模型只在有疑问时按需检索 Trace 与 Diff，避免主对话上下文膨胀。
 
 <img alt="02" src=".github/assets/route-02.svg" width="100%" />

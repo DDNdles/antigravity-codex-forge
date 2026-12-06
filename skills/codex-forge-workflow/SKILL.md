@@ -1,13 +1,10 @@
 ---
 name: codex-forge-workflow
 description: >-
-  Optional multi-stage orchestration workflow (Grill-Me alignment, milestone
-  staging, single-thread execution, and 10-point / 9.5 quality-gate iteration)
-  built on top of the Codex Forge MCP App plugin (codex-forge_forge). Use ONLY
-  when the user explicitly asks for the full multi-stage workflow, milestone
-  planning with 10-point deduction scoring, 9.5/10 iterative gating, or
-  "codex-forge-workflow / 锻造工作流". Runs purely in the Gemini ↔ Codex
-  orchestration layer with zero extra frontend UI.
+  Multi-stage Codex orchestration preset with milestone staging and 9.5/10
+  deduction gating over codex-forge_forge. Use ONLY when explicitly asked for
+  multi-stage milestone review, 9.5/10 scoring, or codex-forge-workflow /
+  锻造工作流.
 ---
 
 # Codex Forge Workflow — Multi-Stage 9.5/10 Orchestration Preset
