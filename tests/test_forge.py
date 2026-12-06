@@ -461,6 +461,77 @@ class CodexForgeTests(unittest.TestCase):
         self.assertEqual(updated["sandbox"], "workspace-write")
         self.assertEqual(updated["approval_policy"], "on-request")
 
+    def test_interactive_on_request_approval_and_auto_never(self) -> None:
+        # 1. Run with approval_policy='never' auto-approves immediately without blocking
+        r_auto = self.manager.create_run(
+            title="Auto Run",
+            cwd=str(self.work_dir),
+            approval_policy="never",
+        )
+        self.manager._thread_to_run["thread-auto-1"] = r_auto["run_id"]
+        auto_resp = self.manager.handle_approval_request(
+            "item/commandExecution/requestApproval",
+            {"threadId": "thread-auto-1", "command": "echo hi"},
+        )
+        self.assertEqual(auto_resp, {"decision": "accept"})
+
+        # 2. Run with approval_policy='on-request' blocks until user allows/denies via UI action
+        r_ask = self.manager.create_run(
+            title="Ask Run",
+            cwd=str(self.work_dir),
+            approval_policy="on-request",
+        )
+        self.manager._thread_to_run["thread-ask-1"] = r_ask["run_id"]
+        results: dict[str, Any] = {}
+
+        def _req_worker() -> None:
+            results["resp"] = self.manager.handle_approval_request(
+                "item/commandExecution/requestApproval",
+                {"threadId": "thread-ask-1", "command": "rm -rf build"},
+            )
+
+        t = threading.Thread(target=_req_worker, daemon=True)
+        t.start()
+
+        pending = []
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            state = self.manager.get_app_state(r_ask["run_id"])
+            pending = state.get("pending_approvals") or []
+            if pending:
+                break
+            time.sleep(0.02)
+
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["kind"], "command")
+        self.assertIn("rm -rf build", pending[0]["detail"])
+        self.assertTrue(t.is_alive())
+
+        # Resolve via MCP forge_app_user_action (deny_request)
+        ui_html = self.data_dir / "dummy.html"
+        ui_html.write_text("<html></html>", encoding="utf-8")
+        mcp = CodexForgeMcpServer(self.manager, ui_html)
+        res = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_app_user_action",
+                    "arguments": {
+                        "run_id": r_ask["run_id"],
+                        "action": "deny_request",
+                        "approval_id": pending[0]["approval_id"],
+                    },
+                },
+            }
+        )
+        self.assertTrue(res["result"]["structuredContent"]["ok"])
+        t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(results["resp"], {"decision": "decline"})
+        self.assertEqual(self.manager.get_app_state(r_ask["run_id"])["pending_approvals"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

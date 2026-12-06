@@ -483,6 +483,11 @@ class TraceStore:
             self._live_order.pop(run_id, None)
             self._bump_locked(run_id)
 
+    def notify_stream_change(self, run_id: Optional[str] = None) -> None:
+        """Wake up any UI long-poll waiters (e.g. when a live approval prompt appears/resolves)."""
+        with self._lock:
+            self._bump_locked(run_id)
+
     def wait_for_change(
         self,
         run_id: Optional[str],

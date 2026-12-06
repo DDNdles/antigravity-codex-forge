@@ -250,8 +250,7 @@ def _model_sort_key(item: dict[str, Any], config_default_model: str) -> tuple[An
     nums = [int(n) for n in re.findall(r"\d+", low)]
     ver_major = -nums[0] if len(nums) >= 1 else 0
     ver_minor = -nums[1] if len(nums) >= 2 else 0
-    variant_rank = 0 if "sol" in low else (1 if "astra" in low else (2 if "terra" in low else 3))
-    return (is_cfg, is_gpt, ver_major, ver_minor, variant_rank, low)
+    return (is_cfg, is_gpt, ver_major, ver_minor, low)
 
 
 def _normalize_approval_policy(policy: Optional[str]) -> str:
@@ -276,6 +275,40 @@ class _ActiveTurnState:
         self.cond = threading.Condition()
 
 
+class _PendingApproval:
+    def __init__(
+        self,
+        approval_id: str,
+        run_id: str,
+        method: str,
+        kind: str,
+        title: str,
+        detail: str,
+        params: dict[str, Any],
+    ) -> None:
+        self.approval_id = approval_id
+        self.run_id = run_id
+        self.method = method
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.params = params
+        self.created_at_ms = now_ms()
+        self.event = threading.Event()
+        self.decision: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "approval_id": self.approval_id,
+            "run_id": self.run_id,
+            "method": self.method,
+            "kind": self.kind,
+            "title": self.title,
+            "detail": self.detail,
+            "created_at_ms": self.created_at_ms,
+        }
+
+
 class RunManager:
     """Coordinates Codex Forge runs, persistent thread reuse, live notifications, and reviews."""
 
@@ -288,10 +321,14 @@ class RunManager:
         self.store = store
         self.client = client or CodexAppServerClient(codex_bin=codex_bin)
         self.client.set_notification_handler(self.handle_notification)
+        if hasattr(self.client, "set_approval_handler"):
+            self.client.set_approval_handler(self.handle_approval_request)
 
         self._lock = threading.RLock()
         self._thread_to_run: dict[str, str] = {}
         self._active_turns: dict[str, _ActiveTurnState] = {}
+        self._pending_approvals: dict[str, _PendingApproval] = {}
+        self._approval_seq = 0
         self._last_receipts: dict[str, dict[str, Any]] = {}
         self._models_cache: Optional[dict[str, Any]] = None
         self._models_cache_ts: float = 0.0
@@ -729,6 +766,7 @@ class RunManager:
             self._thread_to_run[thread_id] = run_id
             self._active_turns[run_id] = turn_state
 
+        self._cancel_pending_approvals(run_id)
         self.store.clear_live_items(run_id)
         self.store.append_event(
             run_id,
@@ -1072,6 +1110,7 @@ class RunManager:
             }
 
         if act == "interrupt":
+            self._cancel_pending_approvals(run_id)
             res = self.client.turn_interrupt(thread_id=thread_id, turn_id=turn_id)
             self.store.append_event(
                 run_id,
@@ -1298,6 +1337,7 @@ class RunManager:
                 "run": None,
                 "events": [],
                 "live_items": [],
+                "pending_approvals": [],
                 "latest_seq": 0,
                 "stream_seq": 0,
                 "runs": runs_list if runs_list is not None else self.store.list_runs(limit=50),
@@ -1319,6 +1359,7 @@ class RunManager:
             "run": meta,
             "events": compact_events,
             "live_items": live_items,
+            "pending_approvals": self._list_pending_approvals(resolved),
             "latest_seq": self.store.latest_seq(resolved),
             "stream_seq": stream_seq,
             "runs": runs_list,
@@ -1346,6 +1387,135 @@ class RunManager:
         return cloned
 
     # ------------------------------------------------------------------
+    # Live Interactive Approval Handling (when approval_policy == "on-request")
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_approval_response(method: str, params: dict[str, Any], allow: bool) -> dict[str, Any]:
+        if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+            return {"decision": "accept" if allow else "decline"}
+        if method == "item/permissions/requestApproval":
+            return {
+                "permissions": (params.get("permissions") or {}) if allow else {},
+                "scope": "turn",
+            }
+        if method in ("applyPatchApproval", "execCommandApproval"):
+            return {"decision": "approved" if allow else "denied"}
+        return {"decision": "accept" if allow else "decline"}
+
+    @staticmethod
+    def _describe_approval_request(method: str, params: dict[str, Any]) -> tuple[str, str, str]:
+        if method in ("item/commandExecution/requestApproval", "execCommandApproval"):
+            cmd = params.get("command") or params.get("parsedCmd") or ""
+            if isinstance(cmd, list):
+                cmd_str = " ".join(str(x) for x in cmd)
+            else:
+                cmd_str = str(cmd or "").strip()
+            reason = str(params.get("reason") or "").strip()
+            detail = cmd_str or reason or "Run shell command"
+            return "command", "Approve shell command", detail[:600]
+        if method in ("item/fileChange/requestApproval", "applyPatchApproval"):
+            reason = str(params.get("reason") or "").strip()
+            changes = params.get("changes") or params.get("fileChanges") or []
+            paths: list[str] = []
+            if isinstance(changes, dict):
+                paths = [str(k) for k in list(changes.keys())[:8]]
+            elif isinstance(changes, list):
+                for ch in changes[:8]:
+                    if isinstance(ch, dict) and ch.get("path"):
+                        paths.append(str(ch["path"]))
+                    elif isinstance(ch, str):
+                        paths.append(ch)
+            detail = ", ".join(paths) if paths else (reason or "Apply file edits")
+            return "file_change", "Approve file changes", detail[:600]
+        if method == "item/permissions/requestApproval":
+            perms = params.get("permissions") or {}
+            detail = json.dumps(perms, ensure_ascii=False) if isinstance(perms, dict) else str(perms)
+            return "permissions", "Approve elevated permissions", detail[:600]
+        return "other", f"Approve {method}", str(params.get("reason") or "")[:400]
+
+    def _list_pending_approvals(self, run_id: Optional[str]) -> list[dict[str, Any]]:
+        if not run_id:
+            return []
+        with self._lock:
+            items = [pa.to_dict() for pa in self._pending_approvals.values() if pa.run_id == run_id]
+        items.sort(key=lambda x: x["created_at_ms"])
+        return items
+
+    def _cancel_pending_approvals(self, run_id: str) -> None:
+        with self._lock:
+            to_cancel = [pa for pa in self._pending_approvals.values() if pa.run_id == run_id]
+            for pa in to_cancel:
+                self._pending_approvals.pop(pa.approval_id, None)
+        for pa in to_cancel:
+            if pa.decision is None:
+                pa.decision = "deny"
+            pa.event.set()
+        if to_cancel:
+            self.store.notify_stream_change(run_id)
+
+    def handle_approval_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Honor per-run approval_policy: auto-approve when 'never', block for user decision when 'on-request'."""
+        thread_id = params.get("threadId")
+        run_id = self._lookup_run_for_thread(thread_id)
+        if not run_id:
+            return self._build_approval_response(method, params, allow=True)
+
+        meta = self.store.load_meta(run_id) or {}
+        policy = _normalize_approval_policy(
+            meta.get("approval_policy") or self._user_prefs.get("approval_policy") or "never"
+        )
+        if policy != "on-request":
+            return self._build_approval_response(method, params, allow=True)
+
+        kind, title, detail = self._describe_approval_request(method, params)
+        with self._lock:
+            self._approval_seq += 1
+            approval_id = f"apr-{self._approval_seq:04d}-{now_ms() % 100000}"
+            pending = _PendingApproval(
+                approval_id=approval_id,
+                run_id=run_id,
+                method=method,
+                kind=kind,
+                title=title,
+                detail=detail,
+                params=params,
+            )
+            self._pending_approvals[approval_id] = pending
+
+        self._set_focus(run_id, f"Waiting for approval: {title}")
+        self.store.notify_stream_change(run_id)
+
+        # Wait until user clicks Allow/Deny in side pane, or turn is interrupted/completed
+        pending.event.wait()
+
+        with self._lock:
+            self._pending_approvals.pop(approval_id, None)
+        self.store.notify_stream_change(run_id)
+
+        allow = pending.decision == "allow"
+        return self._build_approval_response(method, params, allow=allow)
+
+    def resolve_approval(self, approval_id: str, decision: str) -> dict[str, Any]:
+        """Resolve a pending interactive approval request from the side pane UI."""
+        norm = "allow" if str(decision or "").strip().lower() in ("allow", "approve", "accept", "yes") else "deny"
+        with self._lock:
+            pending = self._pending_approvals.pop(approval_id, None)
+        if pending is None:
+            return {"ok": False, "approval_id": approval_id, "error": "Approval request already resolved or expired."}
+
+        pending.decision = norm
+        pending.event.set()
+        self._set_focus(pending.run_id, "Approved · Continuing…" if norm == "allow" else "Denied · Continuing…")
+        self.store.notify_stream_change(pending.run_id)
+        return {
+            "ok": True,
+            "approval_id": approval_id,
+            "run_id": pending.run_id,
+            "decision": norm,
+        }
+
+    # ------------------------------------------------------------------
     # Real-Time Codex App-Server Notification Router
     # ------------------------------------------------------------------
 
@@ -1356,13 +1526,16 @@ class RunManager:
             run_id = self._lookup_run_for_thread(thread_id)
             if run_id:
                 stage_id, round_num, turn_id = self._turn_context(run_id, inner.get("turnId"))
+                resp = params.get("response") or {}
+                dec = str(resp.get("decision") or "").lower() if isinstance(resp, dict) else ""
+                verb = "Denied" if dec in ("decline", "denied") else "Approved"
                 self.store.append_event(
                     run_id,
                     stage_id,
                     round_num,
                     "approval",
-                    f"Auto-approved {params.get('method', 'request')}",
-                    {"method": params.get("method"), "response": params.get("response")},
+                    f"{verb} {params.get('method', 'request')}",
+                    {"method": params.get("method"), "response": resp},
                     turn_id=turn_id,
                     status="completed",
                 )
@@ -1960,6 +2133,7 @@ class RunManager:
         turn_err = turn_obj.get("error")
         duration_ms = turn_obj.get("durationMs")
 
+        self._cancel_pending_approvals(run_id)
         self.store.clear_live_items(run_id)
 
         if turn_err and isinstance(turn_err, dict) and turn_err.get("message"):

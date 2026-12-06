@@ -87,6 +87,8 @@ git clone https://github.com/DDNdles/antigravity-codex-forge.git "$env:USERPROFI
 
 ```bash
 git clone https://github.com/DDNdles/antigravity-codex-forge.git ~/.gemini/config/plugins/codex-forge
+# Si tu sistema solo tiene `python3` (sin alias `python`), actualiza mcp_config.json automáticamente:
+command -v python >/dev/null 2>&1 || python3 -c 'import pathlib; p = pathlib.Path.home()/".gemini/config/plugins/codex-forge/mcp_config.json"; p.write_text(p.read_text().replace("\"python\"", "\"python3\""))'
 ```
 
 Después:

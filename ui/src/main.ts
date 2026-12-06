@@ -17,6 +17,7 @@ import type {
   CodexDefaults,
   CodexRegisteredModel,
   LiveItem,
+  PendingApproval,
   PlanStep,
   RunMeta,
   RunSummary,
@@ -560,6 +561,8 @@ class CodexForgeApp {
   private events: TraceEvent[] = [];
   private eventsById = new Map<string, TraceEvent>();
   private liveItems: LiveItem[] = [];
+  private pendingApprovals: PendingApproval[] = [];
+  private resolvingApprovals = new Set<string>();
   private latestSeq = 0;
   private lastStreamSeq = 0;
   private serverOffsetMs = 0;
@@ -567,6 +570,7 @@ class CodexForgeApp {
   // Persistent UI state
   private infoOpen = false;
   private sidebarOpen = false;
+  private subagentsExpanded = true;
   private openMenu: "none" | "plus" | "model" | "perms" | "ctx" = "none";
   private modelSubmenuId: string | null = null;
   private codexModels: CodexRegisteredModel[] = [];
@@ -795,6 +799,7 @@ class CodexForgeApp {
     if (!data.has_run || !data.run) {
       this.run = null;
       this.liveItems = [];
+      this.pendingApprovals = [];
       this.render();
       return;
     }
@@ -808,6 +813,12 @@ class CodexForgeApp {
     if (typeof data.latest_seq === "number") this.latestSeq = Math.max(this.latestSeq, data.latest_seq);
     if (typeof data.stream_seq === "number") this.lastStreamSeq = data.stream_seq;
     this.liveItems = Array.isArray(data.live_items) ? data.live_items : [];
+    this.pendingApprovals = Array.isArray(data.pending_approvals) ? data.pending_approvals : [];
+    for (const id of Array.from(this.resolvingApprovals)) {
+      if (!this.pendingApprovals.some((p) => p.approval_id === id)) {
+        this.resolvingApprovals.delete(id);
+      }
+    }
     this.render();
   }
 
@@ -857,6 +868,7 @@ class CodexForgeApp {
     this.patchHeader();
     this.patchInfoDrawer();
     this.patchPanelTrajectory();
+    this.patchPendingApprovals();
     this.patchComposer();
   }
 
@@ -1009,6 +1021,7 @@ class CodexForgeApp {
           </button>
 
           <div class="ag-composer-wrap" id="ag-composer-wrap">
+            <div class="ag-approval-host" id="ag-approval-host"></div>
             <div class="ag-composer">
               <div class="ag-composer-card">
                 <textarea
@@ -1237,6 +1250,21 @@ class CodexForgeApp {
       const fullOutBtn = target.closest<HTMLElement>("[data-load-full-event]");
       if (fullOutBtn) {
         void this.loadFullEventOutput(fullOutBtn.dataset.loadFullEvent || "", fullOutBtn);
+        return;
+      }
+
+      const approvalBtn = target.closest<HTMLElement>("[data-approval-decision]");
+      if (approvalBtn) {
+        const aid = approvalBtn.dataset.approvalId || "";
+        const dec = approvalBtn.dataset.approvalDecision || "deny";
+        if (aid) void this.handleApprovalDecision(aid, dec === "allow" ? "allow" : "deny");
+        return;
+      }
+
+      const subToggle = target.closest<HTMLElement>("[data-toggle-subagents]");
+      if (subToggle) {
+        this.subagentsExpanded = !this.subagentsExpanded;
+        this.patchSidebar();
         return;
       }
 
@@ -1635,12 +1663,9 @@ class CodexForgeApp {
       .map((m) => {
         const isSel = m.id === activeId;
         const effText = formatEffortLabel(isSel ? activeEffort : m.default_reasoning_effort);
-        const showNewTag = !m.is_default && /6\.2/i.test(m.id);
         const badgeHtml = m.is_default
           ? `<span class="ag-overlay-badge">Default${icons.info(11)}</span>`
-          : showNewTag
-            ? `<span class="ag-overlay-badge">New${icons.info(11)}</span>`
-            : "";
+          : "";
         return `
           <div class="ag-model-row-wrap">
             <button type="button" class="ag-overlay-item ag-model-item" role="menuitem" data-pop-action="model-select:${escapeHtml(m.id)}" title="${escapeHtml(m.description || m.id)}">
@@ -1746,28 +1771,107 @@ class CodexForgeApp {
   private patchSidebar(): void {
     const listEl = document.getElementById("ag-sidebar-list");
     if (!listEl) return;
-    if (this.runs.length === 0) {
-      listEl.innerHTML = `<div style="padding:14px 10px;font-size:12px;color:var(--ag-text-muted);">No sessions yet.</div>`;
-      return;
-    }
-    const html = this.runs
-      .map((item) => {
-        const selected = !this.forceEmptyNewChat && item.run_id === this.activeRunId;
-        return `
-          <button type="button" class="ag-run-item ${selected ? "is-selected" : ""}" data-select-run="${escapeHtml(item.run_id)}">
-            <div class="ag-run-item-top">
-              <span class="ag-run-dot ${escapeHtml(item.status)}"></span>
-              <span class="ag-run-item-title">${escapeHtml(item.title || item.run_id)}</span>
-            </div>
-            <div class="ag-run-item-meta">
-              <span>${escapeHtml(item.status)}</span>
-            </div>
-          </button>`;
-      })
-      .join("");
+
+    const count = this.runs.length;
+    const rowsHtml =
+      count === 0
+        ? `<div class="ag-subagents-empty">No subagents yet.</div>`
+        : this.runs
+            .map((item) => {
+              const selected = !this.forceEmptyNewChat && item.run_id === this.activeRunId;
+              const status = String(item.status || "").toLowerCase();
+              const statusIco =
+                status === "running"
+                  ? icons.spinner(15)
+                  : status === "failed" || status === "interrupted"
+                    ? `<span class="ag-subagent-ico is-err">${icons.xCircle(16)}</span>`
+                    : status === "completed" || status === "passed" || status === "user_approved"
+                      ? `<span class="ag-subagent-ico">${icons.checkCircleMono(16)}</span>`
+                      : `<span class="ag-subagent-ring"></span>`;
+              return `
+                <button type="button" class="ag-run-item ${selected ? "is-selected" : ""}" data-select-run="${escapeHtml(item.run_id)}" title="${escapeHtml(item.title || item.run_id)}">
+                  ${statusIco}
+                  <span class="ag-run-item-title">${escapeHtml(item.title || item.run_id)}</span>
+                </button>`;
+            })
+            .join("");
+
+    const html = `
+      <div class="ag-subagents-section ${this.subagentsExpanded ? "is-open" : ""}">
+        <button type="button" class="ag-subagents-head" data-toggle-subagents="1" aria-expanded="${this.subagentsExpanded}">
+          <span class="ag-subagents-label">Subagents</span>
+          <span class="ag-subagents-count">${count}</span>
+          <span class="ag-subagents-chev">${icons.chevronDown(14)}</span>
+        </button>
+        ${this.subagentsExpanded ? `<div class="ag-subagents-items">${rowsHtml}</div>` : ""}
+      </div>`;
+
     if (listEl.dataset.sig !== html) {
       listEl.dataset.sig = html;
       listEl.innerHTML = html;
+    }
+  }
+
+  private patchPendingApprovals(): void {
+    const host = document.getElementById("ag-approval-host");
+    if (!host) return;
+    if (!this.pendingApprovals.length) {
+      if (host.innerHTML) {
+        host.innerHTML = "";
+        host.dataset.sig = "";
+      }
+      return;
+    }
+    const html = this.pendingApprovals
+      .map((ap) => {
+        const busy = this.resolvingApprovals.has(ap.approval_id);
+        const ico =
+          ap.kind === "command"
+            ? icons.terminal(15)
+            : ap.kind === "file_change"
+              ? icons.fileDiff(15)
+              : icons.lock(15);
+        return `
+          <div class="ag-approval-card">
+            <div class="ag-approval-head">
+              <span class="ag-approval-ico">${ico}</span>
+              <span class="ag-approval-title">${escapeHtml(ap.title)}</span>
+            </div>
+            ${ap.detail ? `<pre class="ag-approval-detail">${escapeHtml(ap.detail)}</pre>` : ""}
+            <div class="ag-approval-actions">
+              <button type="button" class="ag-approval-btn is-deny" data-approval-id="${escapeHtml(ap.approval_id)}" data-approval-decision="deny" ${busy ? "disabled" : ""}>Deny</button>
+              <button type="button" class="ag-approval-btn is-allow" data-approval-id="${escapeHtml(ap.approval_id)}" data-approval-decision="allow" ${busy ? "disabled" : ""}>${busy ? "Applying…" : "Allow"}</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    if (host.dataset.sig !== html) {
+      host.dataset.sig = html;
+      host.innerHTML = html;
+      if (this.stickyBottom) this.scrollToBottom(false);
+    }
+  }
+
+  private async handleApprovalDecision(approvalId: string, decision: "allow" | "deny"): Promise<void> {
+    if (this.resolvingApprovals.has(approvalId)) return;
+    this.resolvingApprovals.add(approvalId);
+    this.patchPendingApprovals();
+    try {
+      await this.app.callServerTool({
+        name: "forge_app_user_action",
+        arguments: {
+          run_id: this.activeRunId,
+          action: decision === "allow" ? "approve_request" : "deny_request",
+          approval_id: approvalId,
+        },
+      });
+      this.showToast(decision === "allow" ? "Allowed" : "Denied");
+      void this.pollNow(false, 0);
+    } catch (err) {
+      this.resolvingApprovals.delete(approvalId);
+      this.patchPendingApprovals();
+      this.showToast(`Approval failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

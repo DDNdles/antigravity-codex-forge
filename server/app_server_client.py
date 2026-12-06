@@ -99,6 +99,7 @@ def normalize_sandbox_mode(sandbox: Optional[str]) -> str:
 
 
 NotificationCallback = Callable[[str, dict[str, Any]], None]
+ApprovalHandler = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
 class CodexAppServerClient:
@@ -109,10 +110,12 @@ class CodexAppServerClient:
         codex_bin: Optional[str] = None,
         on_notification: Optional[NotificationCallback] = None,
         auto_approve: bool = True,
+        on_approval: Optional[ApprovalHandler] = None,
     ) -> None:
         self._codex_bin_override = codex_bin
         self._on_notification = on_notification
         self._auto_approve = auto_approve
+        self._on_approval = on_approval
 
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._lock = threading.RLock()
@@ -128,6 +131,9 @@ class CodexAppServerClient:
 
     def set_notification_handler(self, callback: NotificationCallback) -> None:
         self._on_notification = callback
+
+    def set_approval_handler(self, callback: Optional[ApprovalHandler]) -> None:
+        self._on_approval = callback
 
     @property
     def is_running(self) -> bool:
@@ -295,25 +301,69 @@ class CodexAppServerClient:
             except Exception as exc:
                 self._stderr_tail.append(f"[notification callback error] {exc}")
 
-    def _handle_server_request(self, req_id: Any, method: str, params: dict[str, Any]) -> None:
-        """Respond to server-initiated approval/input requests without deadlocking."""
+    def _default_server_request_result(self, method: str, params: dict[str, Any]) -> Optional[dict[str, Any]]:
         decision = "accept" if self._auto_approve else "decline"
-        result: dict[str, Any]
-
         if method == "item/commandExecution/requestApproval":
-            result = {"decision": decision}
-        elif method == "item/fileChange/requestApproval":
-            result = {"decision": decision}
-        elif method == "item/permissions/requestApproval":
-            result = {
+            return {"decision": decision}
+        if method == "item/fileChange/requestApproval":
+            return {"decision": decision}
+        if method == "item/permissions/requestApproval":
+            return {
                 "permissions": params.get("permissions") or {} if self._auto_approve else {},
                 "scope": "turn",
             }
-        elif method in ("applyPatchApproval", "execCommandApproval"):
-            result = {"decision": "approved" if self._auto_approve else "denied"}
-        elif method == "item/tool/requestUserInput":
-            result = {"answers": {}}
-        else:
+        if method in ("applyPatchApproval", "execCommandApproval"):
+            return {"decision": "approved" if self._auto_approve else "denied"}
+        if method == "item/tool/requestUserInput":
+            return {"answers": {}}
+        return None
+
+    def _finish_server_request(self, req_id: Any, method: str, params: dict[str, Any], result: dict[str, Any]) -> None:
+        try:
+            self._write_raw({"jsonrpc": "2.0", "id": req_id, "result": result})
+        except Exception as exc:
+            self._stderr_tail.append(f"[server request reply error] {exc}")
+            return
+
+        if self._on_notification is not None:
+            try:
+                self._on_notification(
+                    "codex-forge/serverRequestHandled",
+                    {"method": method, "params": params, "response": result},
+                )
+            except Exception:
+                pass
+
+    def _handle_server_request(self, req_id: Any, method: str, params: dict[str, Any]) -> None:
+        """Respond to server-initiated approval/input requests without blocking stdout reader."""
+        approval_methods = (
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+            "item/permissions/requestApproval",
+            "applyPatchApproval",
+            "execCommandApproval",
+        )
+        if method in approval_methods and self._on_approval is not None:
+            handler = self._on_approval
+
+            def _resolve_async() -> None:
+                try:
+                    res = handler(method, params)
+                    if not isinstance(res, dict):
+                        res = self._default_server_request_result(method, params) or {"decision": "decline"}
+                except Exception:
+                    res = self._default_server_request_result(method, params) or {"decision": "decline"}
+                self._finish_server_request(req_id, method, params, res)
+
+            threading.Thread(
+                target=_resolve_async,
+                name=f"codex-approval-{req_id}",
+                daemon=True,
+            ).start()
+            return
+
+        result = self._default_server_request_result(method, params)
+        if result is None:
             self._write_raw(
                 {
                     "jsonrpc": "2.0",
@@ -326,16 +376,7 @@ class CodexAppServerClient:
             )
             return
 
-        self._write_raw({"jsonrpc": "2.0", "id": req_id, "result": result})
-
-        if self._on_notification is not None:
-            try:
-                self._on_notification(
-                    "codex-forge/serverRequestHandled",
-                    {"method": method, "params": params, "response": result},
-                )
-            except Exception:
-                pass
+        self._finish_server_request(req_id, method, params, result)
 
     def _write_raw(self, payload: dict[str, Any]) -> None:
         proc = self._proc

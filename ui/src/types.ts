@@ -155,11 +155,22 @@ export interface LiveItem {
   payload: Record<string, any>;
 }
 
+export interface PendingApproval {
+  approval_id: string;
+  run_id: string;
+  method: string;
+  kind: "command" | "file_change" | "permissions" | string;
+  title: string;
+  detail: string;
+  created_at_ms: number;
+}
+
 export interface AppStatePayload {
   has_run: boolean;
   run: RunMeta | null;
   events: TraceEvent[];
   live_items: LiveItem[];
+  pending_approvals?: PendingApproval[] | null;
   latest_seq: number;
   stream_seq: number;
   runs?: RunSummary[] | null;

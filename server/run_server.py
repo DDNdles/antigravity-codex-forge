@@ -493,8 +493,19 @@ class CodexForgeMcpServer:
                         "run_id": {"type": "string", "default": ""},
                         "action": {
                             "type": "string",
-                            "enum": ["steer", "interrupt", "approve_now", "chat", "new_chat", "set_config", "refresh_models"],
+                            "enum": [
+                                "steer",
+                                "interrupt",
+                                "approve_now",
+                                "chat",
+                                "new_chat",
+                                "set_config",
+                                "refresh_models",
+                                "approve_request",
+                                "deny_request",
+                            ],
                         },
+                        "approval_id": {"type": "string"},
                         "message": {"type": "string", "default": ""},
                         "cwd": {"type": "string", "default": ""},
                         "model": {"type": "string"},
@@ -892,6 +903,11 @@ class CodexForgeMcpServer:
                     reasoning_effort=args.get("reasoning_effort"),
                     sandbox=args.get("sandbox"),
                     approval_policy=args.get("approval_policy"),
+                )
+            elif act in ("approve_request", "deny_request"):
+                res = self.manager.resolve_approval(
+                    approval_id=str(args.get("approval_id") or ""),
+                    decision="allow" if act == "approve_request" else "deny",
                 )
             elif act == "refresh_models":
                 bundle = self.manager.get_registered_models(force_refresh=True)
