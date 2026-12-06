@@ -648,8 +648,10 @@ button:focus:not(:focus-visible) {
   pointer-events: none;
 }
 
-.ag-pop-sessions {
-  position: relative;
+.ag-popover.ag-pop-sessions {
+  position: absolute;
+  top: 0;
+  left: 0;
   bottom: auto;
   width: min(296px, calc(100vw - 16px));
   padding: 6px;
