@@ -7,6 +7,6 @@
   "suggestedPrompts": [
     "Delegate this coding task to the Codex subagent via codex-forge",
     "Open the Codex Forge live subagent panel to inspect or chat with Codex",
-    "Run codex-forge in review_preset mode (multi-stage 9.5/10 deduction gating) for this feature"
+    "Run codex-forge-review (multi-stage 9.5/10 deduction gating) for this feature"
   ]
 }

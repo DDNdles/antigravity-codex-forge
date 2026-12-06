@@ -113,9 +113,9 @@ All tools are exposed under the `codex-forge_forge` plugin MCP server (alongside
 | `forge_search_trace` | On-demand trace search | Filters persisted events by regex/keyword, event kind, or `only_errors` |
 | `forge_read_trace` | Paginated event / diff reader | Inspects full command output or unified file diffs by `event_id` / `file_path` |
 
-### Optional Preset: `review_preset` (Multi-Stage 9.5/10 Gate)
+### Separate Optional Skill: `codex-forge-review` (Multi-Stage 9.5/10 Gate)
 
-When you **explicitly request** multi-stage milestone planning with strict 10-point deduction scoring (see [skills/codex-forge/SKILL.md](../../skills/codex-forge/SKILL.md)):
+The plugin ships two cleanly decoupled skills: [skills/codex-forge/SKILL.md](../../skills/codex-forge/SKILL.md) for default native Codex subagent delegation, and [skills/codex-forge-review/SKILL.md](../../skills/codex-forge-review/SKILL.md) activated **only when you explicitly request** multi-stage milestone planning with strict 10-point deduction scoring:
 - Create a milestone run with `forge_create_run(..., mode="review_preset", stages=[...], target_score=9.5)`;
 - Dispatch stages on the same persistent `thread_id` via `forge_run_stage` and record itemized deductions via `forge_record_review`;
 - **Zero extra frontend chrome**: the preset runs strictly in the Gemini ↔ Codex protocol layer without adding any score pills, scoreboard drawers, or approval buttons to the UI.
@@ -146,8 +146,10 @@ antigravity-codex-forge/
 ├── assets/
 │   └── logo.svg                     # Google 4-color gradient Codex 6-petal blossom icon
 ├── skills/
-│   └── codex-forge/
-│       └── SKILL.md                 # Native subagent skill + optional review_preset
+│   ├── codex-forge/
+│   │   └── SKILL.md                 # Default skill: pure native Codex subagent workflow
+│   └── codex-forge-review/
+│       └── SKILL.md                 # Optional skill: multi-stage 9.5/10 review_preset workflow
 ├── server/
 │   ├── app_server_client.py         # Bidirectional codex app-server --stdio JSON-RPC client
 │   ├── run_manager.py               # Persistent threads, Codex model registry, live config

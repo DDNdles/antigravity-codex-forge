@@ -117,9 +117,9 @@ npm run build
 | `forge_search_trace` | 按需搜索持久化轨迹 | 按关键字/正则、事件类型或 `only_errors` 精准定位日志 |
 | `forge_read_trace` | 按需分页读取单条日志或 Diff | 按 `event_id` 或 `file_path` 读取完整输出与统一 Diff |
 
-### 可选预设：`review_preset`（多阶段 9.5/10 严格验收模式）
+### 可选独立 Skill：`codex-forge-review`（多阶段 9.5/10 严格验收预设）
 
-当你**明确要求**高标准多阶段开发、10 分扣分制评审或 9.5/10 里程碑把关时，可激活内置的 `review_preset` 预设（详见 [skills/codex-forge/SKILL.md](skills/codex-forge/SKILL.md)）：
+插件内置两个彼此解耦的 Skill：日常默认使用纯粹的 [skills/codex-forge/SKILL.md](skills/codex-forge/SKILL.md)（原生子代理模式）；当你**明确要求**高标准多阶段开发、10 分扣分制评审或 9.5/10 里程碑把关时，才会激活独立的 [skills/codex-forge-review/SKILL.md](skills/codex-forge-review/SKILL.md)：
 
 - 通过 `forge_create_run(..., mode="review_preset", stages=[...], target_score=9.5)` 定义 2–4 个可独立验收的阶段；
 - 使用 `forge_run_stage` 逐阶段在同一个持久化 `thread_id` 上派发与返工，并用 `forge_record_review` 记录扣分项与通过状态；
@@ -154,8 +154,10 @@ antigravity-codex-forge/
 ├── assets/
 │   └── logo.svg                     # 谷歌四色柔光渐变 Codex 六瓣花结矢量图标
 ├── skills/
-│   └── codex-forge/
-│       └── SKILL.md                 # 默认原生子代理规范 + 可选 review_preset 预设说明
+│   ├── codex-forge/
+│   │   └── SKILL.md                 # 默认 Skill：纯粹的原生 Codex 子代理规范
+│   └── codex-forge-review/
+│       └── SKILL.md                 # 可选 Skill：多阶段 10 分扣分制 / 9.5 分门禁评审预设
 ├── server/
 │   ├── app_server_client.py         # 本地 codex app-server --stdio 双向 JSON-RPC 客户端
 │   ├── run_manager.py               # 持久线程管理、Codex 注册模型同步、实时配置与回执
