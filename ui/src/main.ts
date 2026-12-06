@@ -571,6 +571,10 @@ class CodexForgeApp {
   private infoOpen = false;
   private sidebarOpen = false;
   private subagentsExpanded = true;
+  private hostLocale = typeof navigator !== "undefined" ? navigator.language || "zh-CN" : "zh-CN";
+  private workspaceCwd = "";
+  private draftCwd = "";
+  private editingDraftCwd = false;
   private openMenu: "none" | "plus" | "model" | "perms" | "ctx" = "none";
   private modelSubmenuId: string | null = null;
   private codexModels: CodexRegisteredModel[] = [];
@@ -679,6 +683,9 @@ class CodexForgeApp {
     }
     if (ctx.styles?.variables) {
       applyHostStyleVariables(ctx.styles.variables);
+    }
+    if (ctx.locale) {
+      this.hostLocale = String(ctx.locale);
     }
     if (ctx.containerDimensions?.maxHeight && !this.explicitPanelMode) {
       this.setMode("inline");
@@ -790,6 +797,11 @@ class CodexForgeApp {
       this.serverOffsetMs = data.server_time_ms - Date.now();
     }
     if (Array.isArray(data.runs)) this.runs = data.runs;
+    if (typeof data.workspace_cwd === "string" && data.workspace_cwd.trim()) {
+      this.workspaceCwd = data.workspace_cwd.trim();
+    } else if (Array.isArray(data.runs) && data.runs[0]?.cwd && !this.workspaceCwd) {
+      this.workspaceCwd = data.runs[0].cwd;
+    }
     if (Array.isArray(data.codex_models)) this.codexModels = data.codex_models;
     if (data.codex_defaults && typeof data.codex_defaults === "object") this.codexDefaults = data.codex_defaults;
     if (this.forceEmptyNewChat) {
@@ -1250,6 +1262,20 @@ class CodexForgeApp {
       const fullOutBtn = target.closest<HTMLElement>("[data-load-full-event]");
       if (fullOutBtn) {
         void this.loadFullEventOutput(fullOutBtn.dataset.loadFullEvent || "", fullOutBtn);
+        return;
+      }
+
+      const editCwdBtn = target.closest<HTMLElement>("[data-edit-cwd]");
+      if (editCwdBtn) {
+        this.editingDraftCwd = !this.editingDraftCwd;
+        this.patchPanelTrajectory();
+        if (this.editingDraftCwd) {
+          const cwdInp = document.getElementById("ag-empty-cwd-input") as HTMLInputElement | null;
+          if (cwdInp) {
+            cwdInp.focus();
+            cwdInp.select();
+          }
+        }
         return;
       }
 
@@ -1943,27 +1969,71 @@ class CodexForgeApp {
   // 1:1 Native Antigravity 2.0 Trajectory Patcher
   // ---------------------------------------------------------------------------
 
+  private getEffectiveDraftCwd(): string {
+    return (this.draftCwd || this.workspaceCwd || this.runs[0]?.cwd || "").trim();
+  }
+
+  private getDraftFolderLabel(cwd: string): string {
+    const clean = cwd.replace(/[\\/]+$/, "");
+    if (!clean) return "Workspace";
+    const parts = clean.split(/[\\/]/).filter(Boolean);
+    return parts[parts.length - 1] || clean;
+  }
+
   private patchPanelTrajectory(): void {
     const emptyHost = document.getElementById("ag-empty-host");
     const timelineHost = document.getElementById("ag-timeline");
     if (!emptyHost || !timelineHost) return;
 
     if (!this.run) {
-      if (!emptyHost.innerHTML) {
+      const cwd = this.getEffectiveDraftCwd();
+      const folderName = this.getDraftFolderLabel(cwd);
+      const isZh = /^zh/i.test(this.hostLocale || "");
+      const folderBtn = `<button type="button" class="ag-empty-folder" data-edit-cwd="1" title="${escapeHtml(cwd || folderName)}">${escapeHtml(folderName)}</button>`;
+      const promptLine = isZh
+        ? `我们应该在${folderBtn}中做些什么？`
+        : `What should we do in ${folderBtn}?`;
+      const cwdEditHtml = this.editingDraftCwd
+        ? `<div class="ag-empty-cwd-edit"><input type="text" id="ag-empty-cwd-input" class="ag-empty-cwd-input" value="${escapeHtml(cwd)}" placeholder="${isZh ? "输入工作区绝对路径并回车…" : "Enter workspace path and press Enter…"}" /></div>`
+        : "";
+      const emptySig = `${isZh ? "zh" : "en"}|${cwd}|${this.editingDraftCwd ? "1" : "0"}`;
+      if (emptyHost.dataset.sig !== emptySig) {
+        emptyHost.dataset.sig = emptySig;
         emptyHost.innerHTML = `
           <div class="ag-empty">
-            ${icons.sparkColor(26)}
-            <div class="ag-empty-title">Codex Subagent</div>
-            <div class="ag-empty-desc">
-              Ask Codex directly below, or delegate tasks from Antigravity as a native persistent Codex subagent.
-            </div>
+            <div class="ag-empty-ico">${icons.codexCloud(48)}</div>
+            <div class="ag-empty-title">${promptLine}</div>
+            ${cwdEditHtml}
           </div>`;
+        if (this.editingDraftCwd) {
+          const inp = document.getElementById("ag-empty-cwd-input") as HTMLInputElement | null;
+          const commit = () => {
+            if (!inp) return;
+            const next = inp.value.trim();
+            if (next) this.draftCwd = next;
+            this.editingDraftCwd = false;
+            this.patchPanelTrajectory();
+          };
+          inp?.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commit();
+            } else if (e.key === "Escape") {
+              this.editingDraftCwd = false;
+              this.patchPanelTrajectory();
+            }
+          });
+          inp?.addEventListener("blur", commit);
+        }
       }
       timelineHost.innerHTML = "";
       return;
     }
 
-    emptyHost.innerHTML = "";
+    if (emptyHost.innerHTML) {
+      emptyHost.innerHTML = "";
+      emptyHost.dataset.sig = "";
+    }
     const turns = buildNativeTurns(this.events, this.liveItems, null);
     this.patchTurnsContainer(timelineHost, turns, false);
   }
@@ -2781,6 +2851,7 @@ class CodexForgeApp {
     const perm = this.getEffectivePerm();
     const activeModelId = this.getEffectiveModelId();
     const activeEffort = this.getEffectiveEffort(activeModelId);
+    const chosenCwd = action === "new_chat" ? this.getEffectiveDraftCwd() : "";
     this.showToast(action === "new_chat" ? "Starting Codex thread…" : "Sending to Codex…");
     try {
       const res = await this.app.callServerTool({
@@ -2789,6 +2860,7 @@ class CodexForgeApp {
           run_id: action === "new_chat" ? "" : this.run?.run_id || "",
           action,
           message: text,
+          ...(chosenCwd ? { cwd: chosenCwd } : {}),
           ...(activeModelId ? { model: activeModelId } : {}),
           ...(activeEffort ? { reasoning_effort: activeEffort } : {}),
           sandbox: perm.sandbox,

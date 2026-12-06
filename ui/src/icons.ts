@@ -47,6 +47,14 @@ const P = {
 } as const;
 
 export const icons = {
+  /** Soft outline Codex cloud-terminal mark for empty home screen */
+  codexCloud: (size = 46) =>
+    `<svg class="ag-ico ag-codex-cloud" width="${size}" height="${size}" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M18.2 13.6c1.5-3.4 5.2-5.1 8.8-4.1 3.1.8 5.2 3.2 5.9 6.1 3.4 1.1 5.8 4.2 5.6 7.9-.2 3.1-2.1 5.7-4.8 6.9-.6 3.5-3.6 6.2-7.3 6.5-2.6.2-5-.7-6.8-2.3-2.6 1.5-5.9 1.3-8.3-.7-2.6-2.1-3.6-5.5-2.6-8.7-1.9-2.2-2.5-5.3-1.3-8.1 1.4-3.3 5-5.1 8.5-4.3.7-.9 1.5-1.6 2.3-2.2Z"/>
+      <path d="M19.3 20.6 23.1 24.4 19.3 28.2" stroke-width="2.5"/>
+      <path d="M25.5 29.2h4.7" stroke-width="2.5"/>
+    </svg>`,
+
   /** Native Antigravity 4-point gradient spark (plugin brand mark) */
   sparkColor: (size = 15) =>
     `<svg class="ag-ico" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" aria-hidden="true">

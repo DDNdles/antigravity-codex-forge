@@ -1331,7 +1331,11 @@ class RunManager:
         include_models = include_runs or int(since_seq or 0) == 0
         models_bundle = self.get_registered_models(force_refresh=False) if include_models else None
 
+        default_cwd = os.getcwd()
         if not resolved:
+            all_runs = runs_list if runs_list is not None else self.store.list_runs(limit=50)
+            if all_runs and all_runs[0].get("cwd"):
+                default_cwd = str(all_runs[0]["cwd"])
             res_empty: dict[str, Any] = {
                 "has_run": False,
                 "run": None,
@@ -1340,7 +1344,8 @@ class RunManager:
                 "pending_approvals": [],
                 "latest_seq": 0,
                 "stream_seq": 0,
-                "runs": runs_list if runs_list is not None else self.store.list_runs(limit=50),
+                "runs": all_runs,
+                "workspace_cwd": default_cwd,
                 "server_time_ms": now_ms(),
             }
             if models_bundle is not None:
@@ -1349,6 +1354,8 @@ class RunManager:
             return res_empty
 
         meta = self.store.load_meta(resolved)
+        if meta and meta.get("cwd"):
+            default_cwd = str(meta["cwd"])
         events = self.store.load_events(resolved, since_seq=int(since_seq or 0))
         # Trim very large command outputs in bulk polling payload (UI can expand via forge_app_read_event)
         compact_events = [self._compact_event_for_ui(ev) for ev in events]
@@ -1363,6 +1370,7 @@ class RunManager:
             "latest_seq": self.store.latest_seq(resolved),
             "stream_seq": stream_seq,
             "runs": runs_list,
+            "workspace_cwd": default_cwd,
             "server_time_ms": now_ms(),
         }
         if models_bundle is not None:

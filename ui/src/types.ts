@@ -174,6 +174,7 @@ export interface AppStatePayload {
   latest_seq: number;
   stream_seq: number;
   runs?: RunSummary[] | null;
+  workspace_cwd?: string | null;
   codex_models?: CodexRegisteredModel[] | null;
   codex_defaults?: CodexDefaults | null;
   server_time_ms: number;
