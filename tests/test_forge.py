@@ -37,6 +37,18 @@ class FakeCodexClient:
         self._turn_seq = 0
         self._cancel_event = threading.Event()
         self.custom_turn_runner: Optional[Callable[[str, str, str], None]] = None
+        self.is_running: bool = True
+        self.mock_account: dict[str, Any] = {"account": None, "requiresOpenaiAuth": False}
+        self.mock_rate_limits: Optional[dict[str, Any]] = None
+        self.mock_rate_limits_error: Optional[Exception] = None
+
+    def account_read(self, refresh_token: bool = False) -> dict[str, Any]:
+        return dict(self.mock_account)
+
+    def account_rate_limits_read(self) -> dict[str, Any]:
+        if self.mock_rate_limits_error is not None:
+            raise self.mock_rate_limits_error
+        return dict(self.mock_rate_limits or {})
 
     def set_notification_handler(self, cb: Callable[[str, dict[str, Any]], None]) -> None:
         self._cb = cb
@@ -531,6 +543,86 @@ class CodexForgeTests(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertEqual(results["resp"], {"decision": "decline"})
         self.assertEqual(self.manager.get_app_state(r_ask["run_id"])["pending_approvals"], [])
+
+    def test_codex_subscription_usage_and_non_subscription_hide(self) -> None:
+        ui_html = self.data_dir / "dummy.html"
+        ui_html.write_text("<html></html>", encoding="utf-8")
+        mcp = CodexForgeMcpServer(self.manager, ui_html)
+
+        # 1. Non-subscription / unauthenticated user -> codex_usage must be None
+        self.client.mock_account = {"account": None, "requiresOpenaiAuth": False}
+        self.assertIsNone(self.manager.get_codex_usage(force_refresh=True))
+        st_none = self.manager.get_app_state(include_runs=True)
+        self.assertIsNone(st_none.get("codex_usage"))
+
+        # 2. API key user -> codex_usage must also be None
+        self.client.mock_account = {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
+        self.assertIsNone(self.manager.get_codex_usage(force_refresh=True))
+
+        # 3. ChatGPT Plus subscription user -> returns normalized quota buckets & windows
+        self.client.mock_account = {
+            "account": {
+                "type": "chatgpt",
+                "email": "dev@example.com",
+                "planType": "plus",
+                "workspaceName": None,
+            },
+            "requiresOpenaiAuth": True,
+        }
+        self.client.mock_rate_limits = {
+            "ordinaryUsageAllowed": True,
+            "rateLimits": {
+                "limitId": "codex",
+                "limitName": "Codex",
+                "planType": "plus",
+                "primary": {"usedPercent": 32, "windowDurationMins": 300, "resetsAt": 1800000000},
+                "secondary": {"usedPercent": 15, "windowDurationMins": 10080, "resetsAt": 1800500000},
+                "credits": {"hasCredits": True, "unlimited": False, "balance": "$12.50"},
+            },
+        }
+        usage = self.manager.get_codex_usage(force_refresh=True)
+        self.assertIsNotNone(usage)
+        assert usage is not None
+        self.assertTrue(usage["available"])
+        self.assertEqual(usage["plan_type"], "plus")
+        self.assertEqual(usage["plan_label"], "Plus")
+        self.assertEqual(len(usage["buckets"]), 1)
+        b0 = usage["buckets"][0]
+        self.assertEqual(b0["windows"][0]["label"], "5h limit")
+        self.assertEqual(b0["windows"][0]["remaining_percent"], 68)
+        self.assertEqual(b0["windows"][1]["label"], "Weekly limit")
+        self.assertEqual(b0["windows"][1]["remaining_percent"], 85)
+        self.assertEqual(b0["credits"]["balance"], "$12.50")
+
+        # 4. Sparse live `account/rateLimits/updated` notification merges while preserving plan metadata
+        self.client.emit(
+            "account/rateLimits/updated",
+            {
+                "rateLimits": {
+                    "limitId": "codex",
+                    "primary": {"usedPercent": 60, "windowDurationMins": 300, "resetsAt": 1800000000},
+                }
+            },
+        )
+        merged = self.manager.get_codex_usage(force_refresh=False)
+        self.assertIsNotNone(merged)
+        assert merged is not None
+        self.assertEqual(merged["plan_label"], "Plus")
+        self.assertEqual(merged["buckets"][0]["windows"][0]["remaining_percent"], 40)
+
+        # 5. MCP `refresh_usage` action returns live usage cleanly
+        ref_res = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {"name": "forge_app_user_action", "arguments": {"action": "refresh_usage"}},
+            }
+        )
+        sc = ref_res["result"]["structuredContent"]
+        self.assertTrue(sc["ok"])
+        self.assertEqual(sc["codex_usage"]["plan_label"], "Plus")
+        self.assertEqual(sc["codex_usage"]["buckets"][0]["windows"][0]["remaining_percent"], 68)
 
 
 if __name__ == "__main__":

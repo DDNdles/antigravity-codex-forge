@@ -501,6 +501,7 @@ class CodexForgeMcpServer:
                                 "new_chat",
                                 "set_config",
                                 "refresh_models",
+                                "refresh_usage",
                                 "approve_request",
                                 "deny_request",
                             ],
@@ -911,11 +912,20 @@ class CodexForgeMcpServer:
                 )
             elif act == "refresh_models":
                 bundle = self.manager.get_registered_models(force_refresh=True)
+                usage = self.manager.get_codex_usage(force_refresh=True)
                 res = {
                     "ok": True,
                     "action": "refresh_models",
                     "codex_models": bundle["models"],
                     "codex_defaults": bundle["defaults"],
+                    "codex_usage": usage,
+                }
+            elif act == "refresh_usage":
+                usage = self.manager.get_codex_usage(force_refresh=True)
+                res = {
+                    "ok": True,
+                    "action": "refresh_usage",
+                    "codex_usage": usage,
                 }
             else:
                 res = self.manager.steer(

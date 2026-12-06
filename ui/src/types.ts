@@ -67,6 +67,50 @@ export interface CodexDefaults {
   source?: string;
 }
 
+export interface CodexRateLimitWindow {
+  slot: "primary" | "secondary" | string;
+  label: string;
+  used_percent: number;
+  remaining_percent: number;
+  window_duration_mins?: number | null;
+  resets_at?: number | null;
+}
+
+export interface CodexCreditsSnapshot {
+  has_credits: boolean;
+  unlimited: boolean;
+  balance?: string | null;
+}
+
+export interface CodexIndividualLimit {
+  used: string;
+  limit: string;
+  remaining_percent: number;
+  resets_at?: number | null;
+}
+
+export interface CodexUsageBucket {
+  limit_id: string;
+  limit_name: string;
+  plan_type?: string | null;
+  windows: CodexRateLimitWindow[];
+  credits?: CodexCreditsSnapshot | null;
+  individual_limit?: CodexIndividualLimit | null;
+  rate_limit_reached_type?: string | null;
+  spend_control_reached?: boolean | null;
+}
+
+export interface CodexUsage {
+  available: boolean;
+  plan_type?: string | null;
+  plan_label?: string;
+  email?: string | null;
+  workspace_name?: string | null;
+  ordinary_usage_allowed?: boolean | null;
+  buckets: CodexUsageBucket[];
+  fetched_at_ms?: number;
+}
+
 export interface RunMeta {
   run_id: string;
   mode?: "subagent" | "review_preset" | string;
@@ -184,6 +228,7 @@ export interface AppStatePayload {
   projects?: AntigravityProject[] | null;
   codex_models?: CodexRegisteredModel[] | null;
   codex_defaults?: CodexDefaults | null;
+  codex_usage?: CodexUsage | null;
   server_time_ms: number;
   view_mode?: "inline" | "panel";
 }

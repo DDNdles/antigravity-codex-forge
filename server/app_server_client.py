@@ -596,6 +596,16 @@ class CodexAppServerClient:
             )
         return normalized
 
+    def account_read(self, refresh_token: bool = False) -> dict[str, Any]:
+        """Query the logged-in Codex account state (`account/read`)."""
+        res = self._send_request("account/read", {"refreshToken": bool(refresh_token)}, timeout=15.0)
+        return res if isinstance(res, dict) else {}
+
+    def account_rate_limits_read(self) -> dict[str, Any]:
+        """Query the logged-in Codex ChatGPT subscription rate limits (`account/rateLimits/read`)."""
+        res = self._send_request("account/rateLimits/read", {}, timeout=15.0)
+        return res if isinstance(res, dict) else {}
+
     def close(self) -> None:
         with self._lock:
             self._closed = True

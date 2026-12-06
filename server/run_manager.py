@@ -334,6 +334,200 @@ def _normalize_approval_policy(policy: Optional[str]) -> str:
     return "never"
 
 
+_PLAN_LABELS: dict[str, str] = {
+    "free": "Free",
+    "go": "Go",
+    "plus": "Plus",
+    "pro": "Pro",
+    "prolite": "Pro Lite",
+    "promax": "Pro Max",
+    "team": "Team",
+    "self_serve_business_prolite": "Business",
+    "self_serve_business_usage_based": "Business",
+    "business": "Business",
+    "ent26": "Enterprise",
+    "enterprise_cbp_automation": "Enterprise",
+    "enterprise_cbp_usage_based": "Enterprise",
+    "enterprise": "Enterprise",
+    "edu": "Edu",
+    "edu_plus": "Edu Plus",
+    "edu_pro": "Edu Pro",
+    "sci": "Science",
+    "sci_plus": "Science Plus",
+}
+
+
+def _format_plan_label(plan_type: Optional[str]) -> str:
+    key = (plan_type or "").strip().lower()
+    if not key or key == "unknown":
+        return ""
+    return _PLAN_LABELS.get(key, key.replace("_", " ").title())
+
+
+def _format_window_label(slot: str, mins: Optional[int]) -> str:
+    if isinstance(mins, int) and mins > 0:
+        if mins == 10080:
+            return "Weekly limit"
+        if mins % 10080 == 0:
+            return f"{mins // 10080}w limit"
+        if mins == 1440:
+            return "Daily limit"
+        if mins % 1440 == 0:
+            return f"{mins // 1440}d limit"
+        if mins % 60 == 0:
+            return f"{mins // 60}h limit"
+        return f"{mins}m limit"
+    return "Weekly limit" if slot == "secondary" else "Primary limit"
+
+
+def _normalize_rate_limit_window(slot: str, raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    used_raw = raw.get("usedPercent")
+    if used_raw is None:
+        used_raw = raw.get("used_percent")
+    if not isinstance(used_raw, (int, float)):
+        return None
+    used_pct = max(0, min(100, int(round(used_raw))))
+    mins_raw = raw.get("windowDurationMins")
+    if mins_raw is None:
+        mins_raw = raw.get("window_duration_mins")
+    mins = int(mins_raw) if isinstance(mins_raw, (int, float)) and mins_raw > 0 else None
+    resets_raw = raw.get("resetsAt")
+    if resets_raw is None:
+        resets_raw = raw.get("resets_at")
+    resets_at = int(resets_raw) if isinstance(resets_raw, (int, float)) and resets_raw > 0 else None
+    return {
+        "slot": slot,
+        "label": _format_window_label(slot, mins),
+        "used_percent": used_pct,
+        "remaining_percent": max(0, 100 - used_pct),
+        "window_duration_mins": mins,
+        "resets_at": resets_at,
+    }
+
+
+def _normalize_rate_limit_bucket(limit_key: str, snap: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(snap, dict):
+        return None
+    limit_id = str(snap.get("limitId") or snap.get("limit_id") or limit_key or "codex").strip() or "codex"
+    limit_name = str(snap.get("limitName") or snap.get("limit_name") or "").strip()
+    if not limit_name:
+        limit_name = "Codex" if limit_id.lower() == "codex" else limit_id
+
+    windows: list[dict[str, Any]] = []
+    for slot in ("primary", "secondary"):
+        w = _normalize_rate_limit_window(slot, snap.get(slot))
+        if w is not None:
+            windows.append(w)
+
+    credits_obj: Optional[dict[str, Any]] = None
+    raw_credits = snap.get("credits")
+    if isinstance(raw_credits, dict):
+        has_cr = bool(raw_credits.get("hasCredits") or raw_credits.get("has_credits"))
+        unlim = bool(raw_credits.get("unlimited"))
+        bal_raw = raw_credits.get("balance")
+        bal = str(bal_raw).strip() if bal_raw is not None and str(bal_raw).strip() else None
+        if has_cr or unlim or bal:
+            credits_obj = {"has_credits": has_cr, "unlimited": unlim, "balance": bal}
+
+    indiv_obj: Optional[dict[str, Any]] = None
+    raw_indiv = snap.get("individualLimit") or snap.get("individual_limit")
+    if isinstance(raw_indiv, dict) and raw_indiv.get("limit") is not None:
+        rem_raw = raw_indiv.get("remainingPercent")
+        if rem_raw is None:
+            rem_raw = raw_indiv.get("remaining_percent")
+        rem_pct = max(0, min(100, int(round(rem_raw)))) if isinstance(rem_raw, (int, float)) else 0
+        resets_raw = raw_indiv.get("resetsAt") or raw_indiv.get("resets_at")
+        indiv_obj = {
+            "used": str(raw_indiv.get("used") or "0"),
+            "limit": str(raw_indiv.get("limit") or ""),
+            "remaining_percent": rem_pct,
+            "resets_at": int(resets_raw) if isinstance(resets_raw, (int, float)) and resets_raw > 0 else None,
+        }
+
+    if not windows and credits_obj is None and indiv_obj is None:
+        return None
+
+    plan_type = str(snap.get("planType") or snap.get("plan_type") or "").strip().lower() or None
+    return {
+        "limit_id": limit_id,
+        "limit_name": limit_name,
+        "plan_type": plan_type,
+        "windows": windows,
+        "credits": credits_obj,
+        "individual_limit": indiv_obj,
+        "rate_limit_reached_type": snap.get("rateLimitReachedType") or snap.get("rate_limit_reached_type"),
+        "spend_control_reached": snap.get("spendControlReached")
+        if "spendControlReached" in snap
+        else snap.get("spend_control_reached"),
+    }
+
+
+def _normalize_codex_usage(
+    account_res: Optional[dict[str, Any]],
+    limits_res: Optional[dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    if not isinstance(limits_res, dict):
+        return None
+
+    acct = account_res.get("account") if isinstance(account_res, dict) else None
+    acct_plan = str(acct.get("planType") or "").strip().lower() if isinstance(acct, dict) else ""
+    acct_email = str(acct.get("email") or "").strip() if isinstance(acct, dict) else ""
+    acct_ws = str(acct.get("workspaceName") or "").strip() if isinstance(acct, dict) else ""
+
+    buckets: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    by_id = limits_res.get("rateLimitsByLimitId")
+    if isinstance(by_id, dict) and by_id:
+        ordered_keys = sorted(by_id.keys(), key=lambda k: (0 if str(k).lower() == "codex" else 1, str(k).lower()))
+        for k in ordered_keys:
+            b = _normalize_rate_limit_bucket(str(k), by_id[k])
+            if b is not None and b["limit_id"] not in seen_ids:
+                seen_ids.add(b["limit_id"])
+                buckets.append(b)
+
+    if not buckets and isinstance(limits_res.get("rateLimits"), dict):
+        b = _normalize_rate_limit_bucket("codex", limits_res["rateLimits"])
+        if b is not None:
+            buckets.append(b)
+
+    if not buckets:
+        return None
+
+    plan_type = acct_plan or (buckets[0].get("plan_type") or "")
+    ordinary = limits_res.get("ordinaryUsageAllowed")
+    return {
+        "available": True,
+        "plan_type": plan_type or None,
+        "plan_label": _format_plan_label(plan_type),
+        "email": acct_email or None,
+        "workspace_name": acct_ws or None,
+        "ordinary_usage_allowed": ordinary if isinstance(ordinary, bool) else None,
+        "buckets": buckets,
+        "fetched_at_ms": now_ms(),
+    }
+
+
+def _should_probe_codex_account(cfg: dict[str, Any]) -> bool:
+    """Fast 0ms heuristic to decide whether to auto-probe ChatGPT subscription quota before app-server starts."""
+    codex_dir = _codex_home_dir()
+    auth_path = codex_dir / "auth.json"
+    if auth_path.is_file():
+        try:
+            auth_data = json.loads(auth_path.read_text(encoding="utf-8"))
+            if isinstance(auth_data, dict):
+                mode = str(auth_data.get("auth_mode") or "").strip().lower()
+                tokens = auth_data.get("tokens")
+                if mode == "chatgpt" or (isinstance(tokens, dict) and bool(tokens)):
+                    return True
+        except Exception:
+            pass
+    provider = str(cfg.get("model_provider") or "").strip().lower()
+    return provider in ("", "openai", "chatgpt")
+
+
 class _ActiveTurnState:
     def __init__(self, run_id: str, stage_id: str, round_num: int) -> None:
         self.run_id = run_id
@@ -406,6 +600,9 @@ class RunManager:
         self._last_receipts: dict[str, dict[str, Any]] = {}
         self._models_cache: Optional[dict[str, Any]] = None
         self._models_cache_ts: float = 0.0
+        self._usage_cache: Optional[dict[str, Any]] = None
+        self._usage_cache_ready: bool = False
+        self._usage_cache_ts: float = 0.0
         self._user_prefs: dict[str, Optional[str]] = {
             "model": None,
             "reasoning_effort": None,
@@ -503,6 +700,98 @@ class RunManager:
             self._models_cache = payload
             self._models_cache_ts = now_t
         return dict(payload)
+
+    def get_codex_usage(self, force_refresh: bool = False) -> Optional[dict[str, Any]]:
+        """Query logged-in Codex ChatGPT subscription rate limits if available; returns None otherwise."""
+        now_t = time.monotonic()
+        with self._lock:
+            if not force_refresh and self._usage_cache_ready and (now_t - self._usage_cache_ts) < 60.0:
+                return dict(self._usage_cache) if isinstance(self._usage_cache, dict) else None
+
+        if not hasattr(self.client, "account_rate_limits_read"):
+            with self._lock:
+                self._usage_cache = None
+                self._usage_cache_ready = True
+                self._usage_cache_ts = now_t
+            return None
+
+        cfg = _read_codex_config_and_catalog()
+        should_probe = (
+            force_refresh
+            or bool(getattr(self.client, "is_running", False))
+            or _should_probe_codex_account(cfg)
+        )
+        if not should_probe:
+            with self._lock:
+                self._usage_cache = None
+                self._usage_cache_ready = True
+                self._usage_cache_ts = now_t
+            return None
+
+        usage: Optional[dict[str, Any]] = None
+        try:
+            acct_res: Optional[dict[str, Any]] = None
+            if hasattr(self.client, "account_read"):
+                acct_res = self.client.account_read(refresh_token=False)
+                acct = acct_res.get("account") if isinstance(acct_res, dict) else None
+                if not isinstance(acct, dict) or str(acct.get("type") or "").strip().lower() != "chatgpt":
+                    with self._lock:
+                        self._usage_cache = None
+                        self._usage_cache_ready = True
+                        self._usage_cache_ts = now_t
+                    return None
+            limits_res = self.client.account_rate_limits_read()
+            usage = _normalize_codex_usage(acct_res, limits_res)
+        except Exception:
+            usage = None
+
+        with self._lock:
+            self._usage_cache = usage
+            self._usage_cache_ready = True
+            self._usage_cache_ts = now_t
+        return dict(usage) if isinstance(usage, dict) else None
+
+    def _merge_rate_limits_notification(self, params: dict[str, Any]) -> None:
+        raw_snap = params.get("rateLimits") if isinstance(params, dict) else None
+        bucket = _normalize_rate_limit_bucket("codex", raw_snap)
+        if bucket is None:
+            return
+        with self._lock:
+            prev = dict(self._usage_cache) if isinstance(self._usage_cache, dict) else None
+            if prev is not None:
+                buckets = [dict(b) for b in (prev.get("buckets") or []) if isinstance(b, dict)]
+                replaced = False
+                for idx, existing in enumerate(buckets):
+                    if existing.get("limit_id") == bucket["limit_id"]:
+                        # Preserve non-null plan_type if sparse update omits it
+                        if not bucket.get("plan_type") and existing.get("plan_type"):
+                            bucket["plan_type"] = existing["plan_type"]
+                        buckets[idx] = bucket
+                        replaced = True
+                        break
+                if not replaced:
+                    buckets.append(bucket)
+                plan_type = prev.get("plan_type") or bucket.get("plan_type")
+                prev["buckets"] = buckets
+                if plan_type:
+                    prev["plan_type"] = plan_type
+                    prev["plan_label"] = _format_plan_label(str(plan_type))
+                prev["fetched_at_ms"] = now_ms()
+                self._usage_cache = prev
+            else:
+                plan_type = bucket.get("plan_type") or ""
+                self._usage_cache = {
+                    "available": True,
+                    "plan_type": plan_type or None,
+                    "plan_label": _format_plan_label(plan_type),
+                    "email": None,
+                    "workspace_name": None,
+                    "ordinary_usage_allowed": None,
+                    "buckets": [bucket],
+                    "fetched_at_ms": now_ms(),
+                }
+            self._usage_cache_ready = True
+            self._usage_cache_ts = time.monotonic()
 
     def update_run_config(
         self,
@@ -1404,6 +1693,9 @@ class RunManager:
         runs_list = self.store.list_runs(limit=50) if include_runs else None
         include_models = include_runs or int(since_seq or 0) == 0
         models_bundle = self.get_registered_models(force_refresh=False) if include_models else None
+        codex_usage = self.get_codex_usage(force_refresh=False) if include_models else (
+            dict(self._usage_cache) if isinstance(self._usage_cache, dict) else None
+        )
         projects_list = _read_antigravity_projects() if (include_models or not resolved) else None
 
         default_cwd = os.getcwd()
@@ -1429,6 +1721,9 @@ class RunManager:
             if models_bundle is not None:
                 res_empty["codex_models"] = models_bundle["models"]
                 res_empty["codex_defaults"] = models_bundle["defaults"]
+                res_empty["codex_usage"] = codex_usage
+            elif codex_usage is not None:
+                res_empty["codex_usage"] = codex_usage
             return res_empty
 
         meta = self.store.load_meta(resolved)
@@ -1456,6 +1751,9 @@ class RunManager:
         if models_bundle is not None:
             res_full["codex_models"] = models_bundle["models"]
             res_full["codex_defaults"] = models_bundle["defaults"]
+            res_full["codex_usage"] = codex_usage
+        elif codex_usage is not None:
+            res_full["codex_usage"] = codex_usage
         return res_full
 
     @staticmethod
@@ -1608,6 +1906,16 @@ class RunManager:
     # ------------------------------------------------------------------
 
     def handle_notification(self, method: str, params: dict[str, Any]) -> None:
+        if method == "account/rateLimits/updated":
+            self._merge_rate_limits_notification(params)
+            return
+
+        if method == "account/updated":
+            with self._lock:
+                self._usage_cache_ready = False
+                self._usage_cache_ts = 0.0
+            return
+
         if method == "codex-forge/serverRequestHandled":
             inner = params.get("params") or {}
             thread_id = inner.get("threadId")

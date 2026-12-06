@@ -17,6 +17,7 @@ import type {
   AppStatePayload,
   CodexDefaults,
   CodexRegisteredModel,
+  CodexUsage,
   LiveItem,
   PendingApproval,
   PlanStep,
@@ -591,11 +592,13 @@ class CodexForgeApp {
   private popCloseTimer: number | null = null;
   private codexModels: CodexRegisteredModel[] = [];
   private codexDefaults: CodexDefaults | null = null;
+  private codexUsage: CodexUsage | null = null;
   private selectedModel = "";
   private selectedEffort = "";
   private selectedSandbox = "";
   private selectedApproval = "";
   private refreshingModels = false;
+  private refreshingUsage = false;
   private openMap = new Map<string, boolean>();
   private userToggledKeys = new Set<string>();
   private stepsCardOpenMap = new Map<string, boolean>();
@@ -617,7 +620,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.3.0" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.2" }, {});
     this.setupSdkHandlers();
   }
 
@@ -667,6 +670,7 @@ class CodexForgeApp {
       if (Array.isArray(sc.runs)) this.runs = sc.runs;
       if (Array.isArray(sc.codex_models)) this.codexModels = sc.codex_models;
       if (sc.codex_defaults && typeof sc.codex_defaults === "object") this.codexDefaults = sc.codex_defaults;
+      if ("codex_usage" in sc) this.codexUsage = (sc.codex_usage as CodexUsage | null) || null;
       if (Array.isArray(sc.events)) this.mergeEvents(sc.events);
       if (Array.isArray(sc.live_items)) this.liveItems = sc.live_items;
       if (typeof sc.latest_seq === "number") this.latestSeq = Math.max(this.latestSeq, sc.latest_seq);
@@ -814,6 +818,7 @@ class CodexForgeApp {
     }
     if (Array.isArray(data.codex_models)) this.codexModels = data.codex_models;
     if (data.codex_defaults && typeof data.codex_defaults === "object") this.codexDefaults = data.codex_defaults;
+    if ("codex_usage" in data) this.codexUsage = data.codex_usage || null;
     if (this.forceEmptyNewChat) {
       this.render();
       return;
@@ -1104,7 +1109,11 @@ class CodexForgeApp {
       }
       this.openMenu = this.openMenu === which ? "none" : which;
       this.modelSubmenuId = null;
+      this.modelHoverId = null;
       this.renderPopover();
+      if (this.openMenu === "ctx" && this.hasCodexUsage()) {
+        void this.refreshCodexUsage(true);
+      }
     };
     document.getElementById("ag-plus-btn")?.addEventListener("click", () => toggleMenu("plus"));
     document.getElementById("ag-target-pill")?.addEventListener("click", () => toggleMenu("model"));
@@ -1557,12 +1566,60 @@ class CodexForgeApp {
       const sc = extractStructured(res);
       if (Array.isArray(sc?.codex_models)) this.codexModels = sc.codex_models;
       if (sc?.codex_defaults && typeof sc.codex_defaults === "object") this.codexDefaults = sc.codex_defaults;
+      if (sc && "codex_usage" in sc) this.codexUsage = (sc.codex_usage as CodexUsage | null) || null;
       this.showToast(`Synced ${this.codexModels.length} Codex models`);
     } catch {
       this.showToast("Failed to sync Codex models");
     } finally {
       this.refreshingModels = false;
       this.patchComposer();
+    }
+  }
+
+  private hasCodexUsage(): boolean {
+    const u = this.codexUsage;
+    return Boolean(u && u.available && Array.isArray(u.buckets) && u.buckets.length > 0);
+  }
+
+  private formatResetTime(resetsAtSec?: number | null): string {
+    if (!resetsAtSec || !Number.isFinite(resetsAtSec)) return "";
+    const nowSec = Math.floor((Date.now() + this.serverOffsetMs) / 1000);
+    const diff = resetsAtSec - nowSec;
+    if (diff <= 0) return "Resets soon";
+    if (diff < 3600) {
+      return `Resets in ${Math.max(1, Math.ceil(diff / 60))}m`;
+    }
+    if (diff < 86400) {
+      const h = Math.floor(diff / 3600);
+      const m = Math.floor((diff % 3600) / 60);
+      return m > 0 ? `Resets in ${h}h ${m}m` : `Resets in ${h}h`;
+    }
+    const d = Math.floor(diff / 86400);
+    const h = Math.floor((diff % 86400) / 3600);
+    return h > 0 ? `Resets in ${d}d ${h}h` : `Resets in ${d}d`;
+  }
+
+  private async refreshCodexUsage(silent = false): Promise<void> {
+    if (this.refreshingUsage) return;
+    this.refreshingUsage = true;
+    if (!silent) this.renderPopover();
+    try {
+      const res = await this.app.callServerTool({
+        name: "forge_app_user_action",
+        arguments: { action: "refresh_usage" },
+      });
+      const sc = extractStructured(res);
+      if (sc && "codex_usage" in sc) {
+        this.codexUsage = (sc.codex_usage as CodexUsage | null) || null;
+      }
+      if (!silent) {
+        this.showToast(this.hasCodexUsage() ? "Updated Codex usage" : "No subscription usage found");
+      }
+    } catch {
+      if (!silent) this.showToast("Failed to refresh usage");
+    } finally {
+      this.refreshingUsage = false;
+      this.renderPopover();
     }
   }
 
@@ -1598,8 +1655,14 @@ class CodexForgeApp {
     }
     if (action === "open-usage") {
       this.modelSubmenuId = null;
+      this.modelHoverId = null;
       this.openMenu = "ctx";
       this.renderPopover();
+      if (this.hasCodexUsage()) void this.refreshCodexUsage(true);
+      return;
+    }
+    if (action === "refresh-usage") {
+      void this.refreshCodexUsage(false);
       return;
     }
     if (action === "refresh-models") {
@@ -1688,6 +1751,7 @@ class CodexForgeApp {
       document.getElementById(id)?.setAttribute("aria-expanded", String(val));
     }
     if (this.openMenu === "none") {
+      this.modelHoverId = null;
       // Native overlays fade/scale out over 150ms (data-ending-style) instead of
       // vanishing; keep the node mounted until that transition finishes.
       const closing = host.querySelector<HTMLElement>(".ag-popover");
@@ -1823,16 +1887,20 @@ class CodexForgeApp {
       ? "Reload codex-forge MCP to sync models"
       : `${models.length} registered model${models.length === 1 ? "" : "s"}`;
 
-    return `
-      <div class="ag-popover ag-pop-model is-left" role="menu">
-        <div class="ag-overlay-head">Model</div>
-        <div class="ag-model-list">${rowsHtml || `<div class="ag-overlay-empty">No Codex models found</div>`}</div>
-        <div class="ag-overlay-sep"></div>
+    const usageMenuHtml = this.hasCodexUsage()
+      ? `<div class="ag-overlay-sep"></div>
         <button type="button" class="ag-overlay-item ag-model-item" role="menuitem" data-pop-action="open-usage">
           <span class="ag-oi-ico">${icons.speed(16)}</span>
           <span class="ag-oi-title">View Usage</span>
           <span class="ag-overlay-check is-dim">${icons.chevronRight(14)}</span>
-        </button>
+        </button>`
+      : "";
+
+    return `
+      <div class="ag-popover ag-pop-model is-left" role="menu">
+        <div class="ag-overlay-head">Model</div>
+        <div class="ag-model-list">${rowsHtml || `<div class="ag-overlay-empty">No Codex models found</div>`}</div>
+        ${usageMenuHtml}
         <div class="ag-overlay-sep"></div>
         <div class="ag-model-foot">
           <div class="ag-model-foot-info">
@@ -1847,7 +1915,7 @@ class CodexForgeApp {
       </div>`;
   }
 
-  /** Native hover flyout: "Thinking effort" card floating right of the model row. */
+  /** Native hover flyout: "Thinking effort" card floating right of the model row, clamped to viewport. */
   private showEffortPopover(modelId: string, rowEl: HTMLElement): void {
     if (this.effortHideTimer !== null) {
       window.clearTimeout(this.effortHideTimer);
@@ -1883,16 +1951,44 @@ class CodexForgeApp {
       </div>`;
     pop.hidden = false;
     pop.classList.remove("is-closing");
+    pop.style.left = "100%";
+    pop.style.right = "auto";
+    pop.style.top = "0px";
 
     const menuRect = menu.getBoundingClientRect();
     const rowRect = rowEl.getBoundingClientRect();
-    // Native floats the flyout 4px (menu padding) + 1px (menu gap) + hairline above
-    // the hovered row's top edge. The flyout's offsets are measured from the menu's
-    // padding box, hence the extra border width.
     const menuCS = getComputedStyle(menu);
-    const menuBorder = parseFloat(menuCS.borderTopWidth) || 0;
+    const menuBorderTop = parseFloat(menuCS.borderTopWidth) || 0;
+    const menuBorderLeft = parseFloat(menuCS.borderLeftWidth) || 0;
     const menuInset = (parseFloat(menuCS.paddingTop) || 0) + (parseFloat(menuCS.rowGap) || 0);
-    pop.style.top = `${Math.max(0, rowRect.top - menuRect.top - menuInset - menuBorder * 2)}px`;
+    const padBoxTop = menuRect.top + menuBorderTop;
+    const padBoxLeft = menuRect.left + menuBorderLeft;
+    const popH = pop.offsetHeight;
+    const popW = pop.offsetWidth;
+    const margin = 8;
+
+    // Vertical clamping so the bottom of the flyout is never clipped by the pane edge
+    const desiredTop = rowRect.top - menuRect.top - menuInset - menuBorderTop * 2;
+    const minTop = margin - padBoxTop;
+    const maxTop = window.innerHeight - margin - popH - padBoxTop;
+    const clampedTop = Math.max(minTop, Math.min(desiredTop, maxTop));
+    pop.style.top = `${Math.round(clampedTop)}px`;
+
+    // Horizontal clamping: open right when room permits, otherwise flip left or clamp inward
+    if (menuRect.right + popW + margin <= window.innerWidth) {
+      pop.style.left = "100%";
+      pop.style.right = "auto";
+      pop.style.transformOrigin = "0 17px";
+    } else if (menuRect.left - popW >= margin) {
+      pop.style.left = "auto";
+      pop.style.right = "100%";
+      pop.style.transformOrigin = "100% 17px";
+    } else {
+      const targetViewportLeft = Math.max(margin, window.innerWidth - margin - popW);
+      pop.style.left = `${Math.round(targetViewportLeft - padBoxLeft)}px`;
+      pop.style.right = "auto";
+      pop.style.transformOrigin = "0 17px";
+    }
   }
 
   /** Native "compact-tooltip" card shown above the Thinking effort ⓘ icon. */
@@ -1987,7 +2083,90 @@ class CodexForgeApp {
       </div>`;
   }
 
-  /** Native "Context Window" popover (context section only). */
+  /** Render optional Codex subscription Usage section (shown ONLY when logged into a Codex subscription with quota data). */
+  private codexUsageSectionHtml(): string {
+    if (!this.hasCodexUsage() || !this.codexUsage) return "";
+    const u = this.codexUsage;
+    const multiBucket = u.buckets.length > 1;
+    const planBadge = u.plan_label ? `<span class="ag-usage-plan-badge">${escapeHtml(u.plan_label)}</span>` : "";
+
+    const bodyHtml = u.buckets
+      .map((b) => {
+        const groupTitle = multiBucket ? `<div class="ag-oi-group-title">${escapeHtml(b.limit_name)}</div>` : "";
+        const winRows = (b.windows || [])
+          .map((w) => {
+            const rem = Math.max(0, Math.min(100, Math.round(w.remaining_percent)));
+            const blocked = rem <= 0 || u.ordinary_usage_allowed === false;
+            const warn = !blocked && rem <= 20;
+            const statusCls = blocked ? "ag-usage-error" : warn ? "ag-usage-warning" : "";
+            const ringCls = blocked ? " is-error" : warn ? " is-warning" : "";
+            const statusText = blocked ? "Limit reached" : `${rem}% left`;
+            const resetText = this.formatResetTime(w.resets_at);
+            return `
+              <div class="ag-usage-row">
+                <span class="ag-usage-label">${escapeHtml(w.label)}</span>
+                <span class="ag-usage-right">
+                  <span class="${statusCls}">${escapeHtml(statusText)}</span>
+                  <span class="ag-usage-ring-wrap${ringCls}">${icons.progressRing(rem / 100, 14)}</span>
+                </span>
+                ${resetText ? `<span class="ag-usage-sub">${escapeHtml(resetText)}</span>` : ""}
+              </div>`;
+          })
+          .join("");
+
+        let extraRows = "";
+        if (b.credits) {
+          const creditVal = b.credits.unlimited
+            ? "Unlimited"
+            : b.credits.balance
+              ? b.credits.balance
+              : b.credits.has_credits
+                ? "Available"
+                : "";
+          if (creditVal) {
+            extraRows += `
+              <div class="ag-usage-row">
+                <span class="ag-usage-label">Credits</span>
+                <span class="ag-usage-right"><span>${escapeHtml(creditVal)}</span></span>
+              </div>`;
+          }
+        }
+        if (b.individual_limit) {
+          const il = b.individual_limit;
+          const rem = Math.max(0, Math.min(100, Math.round(il.remaining_percent)));
+          const warn = rem <= 20;
+          const ringCls = rem <= 0 ? " is-error" : warn ? " is-warning" : "";
+          const resetText = this.formatResetTime(il.resets_at);
+          extraRows += `
+            <div class="ag-usage-row">
+              <span class="ag-usage-label">Spend limit</span>
+              <span class="ag-usage-right">
+                <span class="${rem <= 0 ? "ag-usage-error" : warn ? "ag-usage-warning" : ""}">${escapeHtml(il.used)} / ${escapeHtml(il.limit)}</span>
+                <span class="ag-usage-ring-wrap${ringCls}">${icons.progressRing(rem / 100, 14)}</span>
+              </span>
+              ${resetText ? `<span class="ag-usage-sub">${escapeHtml(resetText)}</span>` : ""}
+            </div>`;
+        }
+        return `${groupTitle}${winRows}${extraRows}`;
+      })
+      .join("");
+
+    return `
+      <div class="ag-ctx-usage">
+        <div class="ag-ctx-usage-head">
+          <span class="ag-ctx-usage-title-wrap">
+            <span>Usage</span>
+            ${planBadge}
+          </span>
+          <button type="button" class="ag-usage-refresh-btn" data-pop-action="refresh-usage" ${this.refreshingUsage ? "disabled" : ""}>
+            ${this.refreshingUsage ? "Syncing…" : "Refresh"}
+          </button>
+        </div>
+        ${bodyHtml}
+      </div>`;
+  }
+
+  /** Native "Context Window" popover (+ Codex Subscription Usage when available). */
   private ctxMenuHtml(): string {
     const tu = this.run?.token_usage || {};
     const used = Number(tu.total_tokens || 0);
@@ -2014,6 +2193,7 @@ class CodexForgeApp {
           </dl>
           <p class="ag-ctx-note">Counts update as Codex streams this conversation.</p>
         </div>
+        ${this.codexUsageSectionHtml()}
       </div>`;
   }
 
