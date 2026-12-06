@@ -2273,7 +2273,7 @@ button:focus:not(:focus-visible) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: color-mix(in srgb, var(--ag-muted-fg) 68%, transparent);
+  color: color-mix(in srgb, var(--ag-muted-fg) 48%, transparent);
 }
 
 .ag-empty-title {
