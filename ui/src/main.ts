@@ -207,7 +207,7 @@ function formatShortModelLabel(model?: string | null, registered: CodexRegistere
   }
   const found = registered.find((x) => x.id === m || x.display_name === m);
   if (found) return found.display_name;
-  // Strip proxy namespace prefix like "provider/gpt-5.4-codex" -> "gpt-5.4-codex"
+  // Strip proxy namespace prefix like "anyu/gpt-6.2-sol" -> "gpt-6.2-sol"
   const parts = m.split("/");
   const core = parts[parts.length - 1] || m;
   return core.length > 24 ? `${core.slice(0, 23)}…` : core;
@@ -227,6 +227,10 @@ function formatEffortLabel(effort?: string | null): string {
   return e.charAt(0).toUpperCase() + e.slice(1);
 }
 
+/** Native tooltip copy for the "Thinking effort" info icon. */
+const EFFORT_HELP_TEXT =
+  "Controls how much time and quota the model spends reasoning before responding. Higher effort improves accuracy on hard problems, at the cost of slower responses and higher quota use.";
+
 type PermModeKey = "read-only" | "workspace" | "auto" | "full";
 
 interface PermModeDef {
@@ -245,7 +249,7 @@ const PERM_MODES: PermModeDef[] = [
     desc: "Only read files and list directories.",
     sandbox: "read-only",
     approvalPolicy: "on-request",
-    icon: (sz = 17) => icons.visibility(sz),
+    icon: (sz = 18) => icons.visibility(sz),
   },
   {
     key: "workspace",
@@ -253,7 +257,7 @@ const PERM_MODES: PermModeDef[] = [
     desc: "Ask before sensitive operations.",
     sandbox: "workspace-write",
     approvalPolicy: "on-request",
-    icon: (sz = 17) => icons.lock(sz),
+    icon: (sz = 18) => icons.lock(sz),
   },
   {
     key: "auto",
@@ -261,7 +265,7 @@ const PERM_MODES: PermModeDef[] = [
     desc: "Automatically decide if commands run.",
     sandbox: "workspace-write",
     approvalPolicy: "never",
-    icon: (sz = 17) => icons.shield(sz),
+    icon: (sz = 18) => icons.shield(sz),
   },
   {
     key: "full",
@@ -269,7 +273,7 @@ const PERM_MODES: PermModeDef[] = [
     desc: "Run all commands without restrictions.",
     sandbox: "danger-full-access",
     approvalPolicy: "never",
-    icon: (sz = 17) => icons.permissions(sz),
+    icon: (sz = 18) => icons.permissions(sz),
   },
 ];
 
@@ -581,6 +585,10 @@ class CodexForgeApp {
   private addingCustomProject = false;
   private openMenu: "none" | "plus" | "model" | "perms" | "ctx" = "none";
   private modelSubmenuId: string | null = null;
+  private modelHoverId: string | null = null;
+  private effortHideTimer: number | null = null;
+  private tooltipTimer: number | null = null;
+  private popCloseTimer: number | null = null;
   private codexModels: CodexRegisteredModel[] = [];
   private codexDefaults: CodexDefaults | null = null;
   private selectedModel = "";
@@ -1021,7 +1029,7 @@ class CodexForgeApp {
           </div>
 
           <button type="button" class="ag-jump-live" id="ag-jump-live" title="Scroll to bottom">
-            ${icons.arrowDown(15)}
+            ${icons.arrowDown(16)}
           </button>
 
           <div class="ag-composer-wrap" id="ag-composer-wrap">
@@ -1047,7 +1055,7 @@ class CodexForgeApp {
                   </div>
                   <div class="ag-composer-right">
                     <button type="button" class="ag-composer-pill ag-composer-pill-muted" id="ag-sandbox-label" aria-label="Agent permissions" aria-expanded="false">
-                      <span class="ag-pill-ico" id="ag-sandbox-ico">${icons.shield(14)}</span><span id="ag-sandbox-text">Auto</span>${icons.chevronDown(14)}
+                      <span class="ag-pill-ico" id="ag-sandbox-ico">${icons.permissions(14)}</span><span id="ag-sandbox-text">Auto</span>${icons.chevronDown(14)}
                     </button>
                     <button type="button" class="ag-ctx-ring" id="ag-ctx-ring" aria-label="Context window"></button>
                     <button type="button" class="ag-stop-btn" id="ag-stop-btn" style="display:none" title="Interrupt Codex">
@@ -1120,6 +1128,42 @@ class CodexForgeApp {
           this.patchPanelTrajectory();
         }
       }
+    });
+
+    // Hover-driven "Thinking effort" flyout, exactly like the native model menu.
+    this.root.addEventListener("mouseover", (e) => {
+      const t = e.target as HTMLElement | null;
+      if (!t) return;
+      const info = t.closest<HTMLElement>(".ag-effort-info");
+      if (info) {
+        if (this.effortHideTimer !== null) {
+          window.clearTimeout(this.effortHideTimer);
+          this.effortHideTimer = null;
+        }
+        this.showTooltip(info);
+        return;
+      }
+      const row = t.closest<HTMLElement>("[data-model-hover]");
+      if (row) {
+        this.showEffortPopover(row.dataset.modelHover || "", row);
+        return;
+      }
+      if (t.closest("#ag-effort-pop")) {
+        if (this.effortHideTimer !== null) {
+          window.clearTimeout(this.effortHideTimer);
+          this.effortHideTimer = null;
+        }
+        return;
+      }
+      if (this.modelHoverId) this.scheduleEffortHide();
+    });
+
+    this.root.addEventListener("mouseout", (e) => {
+      const t = e.target as HTMLElement | null;
+      if (!t || !t.closest(".ag-effort-info")) return;
+      const to = e.relatedTarget instanceof Element ? (e.relatedTarget as HTMLElement) : null;
+      if (to && to.closest(".ag-effort-info") === t.closest(".ag-effort-info")) return;
+      this.hideTooltip();
     });
 
     const input = document.getElementById("ag-composer-input") as HTMLTextAreaElement | null;
@@ -1644,10 +1688,32 @@ class CodexForgeApp {
       document.getElementById(id)?.setAttribute("aria-expanded", String(val));
     }
     if (this.openMenu === "none") {
-      if (host.innerHTML) host.innerHTML = "";
-      host.dataset.sig = "";
+      // Native overlays fade/scale out over 150ms (data-ending-style) instead of
+      // vanishing; keep the node mounted until that transition finishes.
+      const closing = host.querySelector<HTMLElement>(".ag-popover");
+      if (closing) {
+        closing.classList.add("is-closing");
+        if (this.popCloseTimer !== null) window.clearTimeout(this.popCloseTimer);
+        this.popCloseTimer = window.setTimeout(() => {
+          this.popCloseTimer = null;
+          const still = host.querySelector(".ag-popover.is-closing");
+          if (still) {
+            host.innerHTML = "";
+            host.dataset.sig = "";
+          }
+        }, 150);
+      } else {
+        host.innerHTML = "";
+        host.dataset.sig = "";
+      }
+      this.hideTooltip();
       return;
     }
+    if (this.popCloseTimer !== null) {
+      window.clearTimeout(this.popCloseTimer);
+      this.popCloseTimer = null;
+    }
+    host.querySelector<HTMLElement>(".ag-popover.is-closing")?.classList.remove("is-closing");
     const html =
       this.openMenu === "plus"
         ? this.plusMenuHtml()
@@ -1661,6 +1727,8 @@ class CodexForgeApp {
       host.innerHTML = html;
       this.positionPopover();
     }
+    // Background re-renders must not dismiss a tooltip whose icon is still mounted.
+    if (!host.querySelector(".ag-effort-info")) this.hideTooltip();
   }
 
   /** Anchor the popover to its trigger button exactly like the native overlays. */
@@ -1694,12 +1762,12 @@ class CodexForgeApp {
   /** Native 1:1 "Add Context" menu (+ button). */
   private plusMenuHtml(): string {
     const items: Array<{ act: string; label: string; ico: string; trail?: string }> = [
-      { act: "files", label: "Files", ico: icons.attachFile(16) },
-      { act: "folder", label: "Folder", ico: icons.folder(16) },
-      { act: "mentions", label: "Mentions", ico: icons.mentions(16) },
-      { act: "actions", label: "Actions", ico: icons.actionsSlash(16) },
-      { act: "browser", label: "Browser", ico: icons.browser(16) },
-      { act: "drive", label: "Drive", ico: icons.drive(16), trail: "Set up" },
+      { act: "files", label: "Files", ico: icons.attachFile(14) },
+      { act: "folder", label: "Folder", ico: icons.folder(14) },
+      { act: "mentions", label: "Mentions", ico: icons.mentions(14) },
+      { act: "actions", label: "Actions", ico: icons.actionsSlash(14) },
+      { act: "browser", label: "Browser", ico: icons.browser(14) },
+      { act: "drive", label: "Drive", ico: icons.drive(14), trail: "Set up" },
     ];
     return `
       <div class="ag-popover ag-pop-context is-left" role="menu">
@@ -1724,41 +1792,6 @@ class CodexForgeApp {
     const models = this.getDisplayModels();
     const isStaleBackend = this.codexModels.length === 0;
 
-    // Reasoning Effort sub-view when user clicks a model's chevron or active model
-    if (this.modelSubmenuId) {
-      const target = models.find((m) => m.id === this.modelSubmenuId);
-      if (target) {
-        const effList =
-          target.supported_reasoning_efforts && target.supported_reasoning_efforts.length > 0
-            ? target.supported_reasoning_efforts
-            : [{ effort: "low" }, { effort: "medium" }, { effort: "high" }, { effort: "max" }];
-        const curEffForTarget = target.id === activeId ? activeEffort : target.default_reasoning_effort || activeEffort;
-        return `
-          <div class="ag-popover ag-pop-model is-left" role="menu">
-            <button type="button" class="ag-overlay-back" data-pop-action="model-back">
-              ${icons.chevronLeft(15)}
-              <span>${escapeHtml(target.display_name)}</span>
-              <span class="ag-oi-sub" style="margin-left:auto">Effort</span>
-            </button>
-            <div class="ag-overlay-sep"></div>
-            <div class="ag-model-list">
-              ${effList
-                .map((opt) => {
-                  const sel = target.id === activeId && opt.effort === curEffForTarget;
-                  const lbl = formatEffortLabel(opt.effort);
-                  const isDef = opt.effort === target.default_reasoning_effort;
-                  return `<button type="button" class="ag-overlay-item ag-model-item" role="menuitem" data-pop-action="effort-select:${escapeHtml(target.id)}|${escapeHtml(opt.effort)}">
-                    <span class="ag-oi-model">${escapeHtml(lbl)}</span>
-                    ${isDef ? `<span class="ag-overlay-badge">Default</span>` : ""}
-                    <span class="ag-overlay-check">${sel ? icons.check(15) : ""}</span>
-                  </button>`;
-                })
-                .join("")}
-            </div>
-          </div>`;
-      }
-    }
-
     const providerName = (this.codexDefaults?.model_provider || "codex").trim();
     const providerTitle = providerName ? `Codex · ${providerName}` : "Codex CLI";
     const rowsHtml = models
@@ -1766,19 +1799,20 @@ class CodexForgeApp {
         const isSel = m.id === activeId;
         const effText = formatEffortLabel(isSel ? activeEffort : m.default_reasoning_effort);
         const badgeHtml = m.is_default
-          ? `<span class="ag-overlay-badge">Default${icons.info(11)}</span>`
+          ? `<span class="ag-overlay-badge">Default${icons.info(12)}</span>`
           : "";
         return `
-          <div class="ag-model-row-wrap">
-            <button type="button" class="ag-overlay-item ag-model-item" role="menuitem" data-pop-action="model-select:${escapeHtml(m.id)}" title="${escapeHtml(m.description || m.id)}">
-              <span class="ag-oi-ico">${this.modelIcon(m.id, 15)}</span>
+          <div class="ag-model-row-wrap" data-model-hover="${escapeHtml(m.id)}">
+            <button type="button" class="ag-overlay-item ag-model-item${isSel ? " is-selected" : ""}" role="menuitem" data-pop-action="model-select:${escapeHtml(m.id)}" title="${escapeHtml(m.description || m.id)}">
+              <span class="ag-oi-ico">${this.modelIcon(m.id, 14)}</span>
               <span class="ag-oi-model">${escapeHtml(m.display_name)}</span>
-              ${effText ? `<span class="ag-oi-sub ag-effort-link" data-pop-action="model-efforts:${escapeHtml(m.id)}" title="Choose reasoning effort">${escapeHtml(effText)}</span>` : ""}
+              ${effText ? `<span class="ag-oi-sub ag-effort-link">${escapeHtml(effText)}</span>` : ""}
               ${badgeHtml}
               ${
                 isSel
-                  ? `<span class="ag-overlay-check">${icons.check(15)}</span>`
-                  : `<span class="ag-overlay-check is-dim ag-effort-trigger" data-pop-action="model-efforts:${escapeHtml(m.id)}" title="Choose reasoning effort">${icons.chevronRight(14)}</span>`
+                  ? `<span class="ag-overlay-check ag-check-idle">${icons.check(14)}</span>
+                     <span class="ag-overlay-check is-dim ag-effort-trigger ag-check-hover">${icons.chevronRight(14)}</span>`
+                  : `<span class="ag-overlay-check is-dim ag-effort-trigger">${icons.chevronRight(14)}</span>`
               }
             </button>
           </div>`;
@@ -1809,7 +1843,124 @@ class CodexForgeApp {
             ${this.refreshingModels ? "Syncing…" : "Refresh"}
           </button>
         </div>
+        <div class="ag-effort-pop" id="ag-effort-pop" hidden></div>
       </div>`;
+  }
+
+  /** Native hover flyout: "Thinking effort" card floating right of the model row. */
+  private showEffortPopover(modelId: string, rowEl: HTMLElement): void {
+    if (this.effortHideTimer !== null) {
+      window.clearTimeout(this.effortHideTimer);
+      this.effortHideTimer = null;
+    }
+    const pop = document.getElementById("ag-effort-pop");
+    const menu = rowEl.closest<HTMLElement>(".ag-pop-model");
+    const target = this.getDisplayModels().find((m) => m.id === modelId);
+    if (!pop || !menu || !target) return;
+    if (this.modelHoverId === modelId && !pop.hidden) return;
+    this.modelHoverId = modelId;
+
+    const activeId = this.getEffectiveModelId();
+    const activeEffort = this.getEffectiveEffort(activeId);
+    const cur = target.id === activeId ? activeEffort : target.default_reasoning_effort || activeEffort;
+    const effList =
+      target.supported_reasoning_efforts && target.supported_reasoning_efforts.length > 0
+        ? target.supported_reasoning_efforts
+        : [{ effort: "low" }, { effort: "medium" }, { effort: "high" }, { effort: "max" }];
+
+    pop.innerHTML = `
+      <div class="ag-effort-head"><span>Thinking effort</span><span class="ag-effort-info" role="img" aria-label="${EFFORT_HELP_TEXT}">${icons.info(13)}</span></div>
+      <div class="ag-effort-list">
+        ${effList
+          .map(
+            (opt) => `
+          <button type="button" class="ag-overlay-item" role="menuitem" data-pop-action="effort-select:${escapeHtml(target.id)}|${escapeHtml(opt.effort)}">
+            <span class="ag-effort-label">${escapeHtml(formatEffortLabel(opt.effort))}</span>
+            ${opt.effort === cur ? `<span class="ag-effort-check">${icons.check(14)}</span>` : ""}
+          </button>`
+          )
+          .join("")}
+      </div>`;
+    pop.hidden = false;
+    pop.classList.remove("is-closing");
+
+    const menuRect = menu.getBoundingClientRect();
+    const rowRect = rowEl.getBoundingClientRect();
+    // Native floats the flyout 4px (menu padding) + 1px (menu gap) + hairline above
+    // the hovered row's top edge. The flyout's offsets are measured from the menu's
+    // padding box, hence the extra border width.
+    const menuCS = getComputedStyle(menu);
+    const menuBorder = parseFloat(menuCS.borderTopWidth) || 0;
+    const menuInset = (parseFloat(menuCS.paddingTop) || 0) + (parseFloat(menuCS.rowGap) || 0);
+    pop.style.top = `${Math.max(0, rowRect.top - menuRect.top - menuInset - menuBorder * 2)}px`;
+  }
+
+  /** Native "compact-tooltip" card shown above the Thinking effort ⓘ icon. */
+  private showTooltip(anchor: HTMLElement): void {
+    const text = anchor.getAttribute("aria-label") || "";
+    if (!text) return;
+    if (this.tooltipTimer !== null) window.clearTimeout(this.tooltipTimer);
+    // Native waits ~300ms of hover intent before showing the card.
+    this.tooltipTimer = window.setTimeout(() => {
+      this.tooltipTimer = null;
+      if (!anchor.isConnected) return;
+      let tip = document.getElementById("ag-tooltip");
+      if (!tip) {
+        tip = document.createElement("div");
+        tip.id = "ag-tooltip";
+        tip.className = "ag-tip";
+        tip.setAttribute("role", "tooltip");
+        tip.hidden = true;
+        document.body.appendChild(tip);
+      }
+      if (tip.textContent !== text) tip.textContent = text;
+      tip.hidden = false;
+      const r = anchor.getBoundingClientRect();
+      const w = tip.offsetWidth;
+      const h = tip.offsetHeight;
+      const margin = 4;
+      const maxLeft = Math.max(margin, window.innerWidth - w - margin);
+      // Native centers the 320px card over the icon, 6px above it, and shifts it
+      // horizontally to stay inside the pane.
+      const left = Math.min(Math.max(margin, r.left + r.width / 2 - w / 2), maxLeft);
+      let top = r.top - 6 - h;
+      if (top < margin) top = r.bottom + 6;
+      tip.style.left = `${left}px`;
+      tip.style.top = `${top}px`;
+    }, 300);
+  }
+
+  private hideTooltip(): void {
+    if (this.tooltipTimer !== null) {
+      window.clearTimeout(this.tooltipTimer);
+      this.tooltipTimer = null;
+    }
+    const tip = document.getElementById("ag-tooltip");
+    if (tip && !tip.hidden) tip.hidden = true;
+  }
+
+  private scheduleEffortHide(): void {
+    if (this.effortHideTimer !== null) window.clearTimeout(this.effortHideTimer);
+    this.effortHideTimer = window.setTimeout(() => {
+      this.effortHideTimer = null;
+      this.modelHoverId = null;
+      const pop = document.getElementById("ag-effort-pop");
+      if (pop && !pop.hidden) {
+        // Native submenu leaves with the same 150ms fade/scale as it enters.
+        pop.classList.add("is-closing");
+        window.setTimeout(() => {
+          if (pop.classList.contains("is-closing")) {
+            pop.hidden = true;
+            pop.innerHTML = "";
+            pop.classList.remove("is-closing");
+          }
+        }, 150);
+      } else if (pop) {
+        pop.hidden = true;
+        pop.innerHTML = "";
+      }
+      this.hideTooltip();
+    }, 140);
   }
 
   /** Native 1:1 "Local Permissions" menu (distinct Eye / Lock / Shield / Shield-! icons + From settings ⓘ). */
@@ -1823,14 +1974,14 @@ class CodexForgeApp {
           const isSel = m.key === activePerm.key;
           const isFromSettings = m.key === settingsPerm.key;
           return `<button type="button" class="ag-overlay-item ag-overlay-item-stacked" role="menuitem" data-pop-action="perm:${m.key}">
-            <span class="ag-oi-ico">${m.icon(17)}</span>
+            <span class="ag-oi-ico">${m.icon(18)}</span>
             <span class="ag-oi-body">
               <span class="ag-oi-title">${escapeHtml(m.label)}${
-                isFromSettings ? `<span class="ag-overlay-badge">From settings${icons.info(11)}</span>` : ""
+                isFromSettings ? `<span class="ag-overlay-badge">From settings${icons.info(12)}</span>` : ""
               }</span>
               <span class="ag-oi-desc">${escapeHtml(m.desc)}</span>
             </span>
-            <span class="ag-overlay-check">${isSel ? icons.check(15) : ""}</span>
+            ${isSel ? `<span class="ag-overlay-check">${icons.check(16)}</span>` : ""}
           </button>`;
         }).join("")}
       </div>`;

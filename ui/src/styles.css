@@ -68,6 +68,7 @@
   --ag-composer-inner-ring: rgb(10 10 12 / 0.06);
   --ag-scroll-thumb: rgb(10 10 12 / 0.16);
   --ag-scroll-thumb-hover: rgb(10 10 12 / 0.28);
+  --ag-chip-shadow: 0 4px 12px -4px rgb(16 24 40 / 0.16), 0 1px 2px rgb(16 24 40 / 0.06);
 
   /* Typography scale (native text-* tokens) */
   --ag-text-xs: 11px;
@@ -206,6 +207,7 @@ html.dark {
   --ag-composer-inner-ring: rgb(255 255 255 / 0.08);
   --ag-scroll-thumb: rgb(255 255 255 / 0.18);
   --ag-scroll-thumb-hover: rgb(255 255 255 / 0.3);
+  --ag-chip-shadow: 0 4px 12px -4px rgb(0 0 0 / 0.5), 0 1px 2px rgb(0 0 0 / 0.3);
 
   --ag-code-fg: color-mix(in oklab, #d4d4d8 65%, #8ab4f8);
   --ag-syn-default: #f8f8f2;
@@ -264,6 +266,8 @@ body {
   font-size: var(--ag-text-base);
   font-weight: var(--ag-weight-normal);
   line-height: 20px;
+  /* Native Google Sans Flex axes: 8% narrower width, upright, no ROND. */
+  font-variation-settings: "ROND" 0, "slnt" 0, "wdth" 92;
   font-feature-settings: "rclt" 1;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -543,7 +547,6 @@ button:focus:not(:focus-visible) {
 .is-open > .ag-accordion-body,
 .ag-accordion-body.is-open {
   display: block;
-  animation: agAccordionIn var(--ag-duration) var(--ag-ease-out);
 }
 
 .ag-chevron {
@@ -2005,7 +2008,7 @@ button:focus:not(:focus-visible) {
   position: absolute;
   left: 50%;
   bottom: 116px;
-  transform: translateX(-50%) translateY(8px);
+  transform: translateX(-50%) translateY(16px);
   opacity: 0;
   pointer-events: none;
   width: 32px;
@@ -2022,9 +2025,8 @@ button:focus:not(:focus-visible) {
     0 2px 6px -1px rgb(10 10 12 / 0.024);
   color: var(--ag-secondary-fg);
   transition:
-    opacity var(--ag-duration) var(--ag-ease),
-    transform var(--ag-duration) var(--ag-ease),
-    background-color var(--ag-duration) var(--ag-ease);
+    opacity 300ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 300ms cubic-bezier(0.16, 1, 0.3, 1);
   z-index: 20;
 }
 .ag-jump-live:hover {
@@ -2161,7 +2163,6 @@ button:focus:not(:focus-visible) {
   white-space: nowrap;
   max-width: 100%;
   overflow: hidden;
-  transition: background-color var(--ag-duration) var(--ag-ease);
 }
 .ag-composer-pill > span {
   overflow: hidden;
@@ -2208,15 +2209,14 @@ button:focus:not(:focus-visible) {
   width: 28px;
   height: 28px;
   border-radius: 9999px;
-  transition: background-color var(--ag-duration) var(--ag-ease);
 }
 .ag-ctx-ring:hover,
 .ag-ctx-ring[aria-expanded="true"] {
   background: var(--ag-muted);
 }
 .ag-ctx-ring svg {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
 }
 
 /* Circular send / stop buttons */
@@ -2614,22 +2614,28 @@ button:focus:not(:focus-visible) {
   box-shadow:
     inset 0 1px 0 var(--ag-glass-highlight),
     var(--ag-glass-shadow);
-  animation: agPopIn 120ms var(--ag-ease-out);
+  animation: agPopInTop 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: 50% 100%;
   font-size: var(--ag-text-compact);
   line-height: 18.5714px;
 }
-/* Native menu widths (measured from the running Antigravity UI) */
+/* Native menu widths: the values below are the native content widths; the
+   padding box (8px padding + 2 hairlines) lands at 318.75 / 290.25 / 160. */
 .ag-pop-context {
   width: 160px;
+  box-sizing: border-box;
 }
 .ag-pop-context .ag-overlay-item {
   padding: 4px 8px 4px 6px;
+  line-height: 18.5714px;
 }
 .ag-pop-model {
-  width: 309px;
+  width: 309.42px;
+  box-sizing: content-box;
 }
 .ag-pop-perms {
-  width: 281px;
+  width: 280.91px;
+  box-sizing: content-box;
 }
 .ag-popover.is-left {
   left: 8px;
@@ -2646,15 +2652,46 @@ button:focus:not(:focus-visible) {
   position: relative;
 }
 
-@keyframes agPopIn {
+/* Native Base UI "animate-slideIn": 150ms expo-out, opening upward from +8px. */
+@keyframes agPopInTop {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(8px) scaleY(0.95);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: translateY(0) scaleY(1);
   }
+}
+@keyframes agPopInRight {
+  from {
+    opacity: 0;
+    transform: translateX(-8px) scaleX(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scaleX(1);
+  }
+}
+@keyframes agPopOutTop {
+  to {
+    opacity: 0;
+    transform: translateY(8px) scaleY(0.95);
+  }
+}
+@keyframes agPopOutRight {
+  to {
+    opacity: 0;
+    transform: translateX(-8px) scaleX(0.95);
+  }
+}
+.ag-popover.is-closing {
+  animation: agPopOutTop 150ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  pointer-events: none;
+}
+.ag-effort-pop.is-closing {
+  animation: agPopOutRight 150ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  pointer-events: none;
 }
 
 .ag-overlay-head {
@@ -2677,7 +2714,6 @@ button:focus:not(:focus-visible) {
   font-weight: var(--ag-weight-normal);
   color: var(--ag-secondary-fg);
   text-align: left;
-  transition: background-color var(--ag-duration) var(--ag-ease);
 }
 .ag-overlay-item:hover {
   background: var(--ag-muted);
@@ -2694,8 +2730,6 @@ button:focus:not(:focus-visible) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 16px;
-  height: 16px;
   flex-shrink: 0;
   color: var(--ag-secondary-fg);
 }
@@ -2773,6 +2807,10 @@ button:focus:not(:focus-visible) {
   gap: 6px;
   padding: 4px 8px;
 }
+/* Native marks the current model with foreground ink; other rows stay secondary. */
+.ag-model-item.is-selected {
+  color: var(--ag-fg);
+}
 
 .ag-oi-model {
   font-size: var(--ag-text-sm);
@@ -2791,22 +2829,19 @@ button:focus:not(:focus-visible) {
   opacity: 0.7;
   flex-shrink: 0;
 }
+/* Native renders the effort text as a plain 70%-opacity span (no hover chip). */
 .ag-effort-link {
-  padding: 1px 4px;
-  border-radius: 5px;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-.ag-effort-link:hover {
-  background: var(--ag-secondary);
-  color: var(--ag-fg);
+  padding: 0;
+  border-radius: 0;
 }
 .ag-overlay-check {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 16px;
+  justify-content: flex-end;
+  width: 18px;
   height: 16px;
+  padding-left: 4px;
   flex-shrink: 0;
   color: inherit;
 }
@@ -2815,12 +2850,19 @@ button:focus:not(:focus-visible) {
   opacity: 0.5;
 }
 .ag-effort-trigger {
-  transition: background-color 120ms ease, opacity 120ms ease;
+  transition: opacity 120ms ease;
 }
-.ag-effort-trigger:hover {
-  background: var(--ag-secondary);
-  color: var(--ag-fg);
+.ag-model-item:hover .ag-effort-trigger {
   opacity: 1;
+}
+.ag-check-hover {
+  display: none;
+}
+.ag-model-item:hover .ag-check-idle {
+  display: none;
+}
+.ag-model-item:hover .ag-check-hover {
+  display: inline-flex;
 }
 .ag-overlay-badge {
   display: inline-flex;
@@ -2910,7 +2952,6 @@ button:focus:not(:focus-visible) {
   font-size: var(--ag-text-sm);
   line-height: 16px;
   font-weight: var(--ag-weight-medium);
-  transition: background-color var(--ag-duration) var(--ag-ease);
 }
 .ag-model-foot-btn:hover:not(:disabled) {
   background: var(--ag-muted);
@@ -2918,6 +2959,103 @@ button:focus:not(:focus-visible) {
 .ag-model-foot-btn:disabled {
   opacity: 0.55;
   cursor: default;
+}
+
+/* Hover-flying "Thinking effort" submenu (native 160px card) */
+.ag-effort-pop {
+  position: absolute;
+  left: 100%;
+  width: 160px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px;
+  background: var(--ag-card);
+  color: var(--ag-fg);
+  border-radius: 12px;
+  border: var(--ag-hairline) solid var(--ag-glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--ag-glass-highlight),
+    var(--ag-glass-shadow);
+  z-index: 40;
+  animation: agPopInRight 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  transform-origin: 0 17px;
+}
+.ag-effort-pop[hidden] {
+  display: none;
+}
+.ag-effort-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 450;
+  color: var(--ag-muted-fg);
+}
+.ag-effort-info {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  width: 13px;
+  height: 13px;
+  color: var(--ag-muted-fg);
+  transition: color 120ms var(--ag-ease);
+}
+.ag-effort-info:hover {
+  color: var(--ag-fg);
+}
+
+/* Native "compact-tooltip": 320px card, 16px radius, 12px/1.4, chip shadow. */
+.ag-tip {
+  position: fixed;
+  z-index: 80;
+  pointer-events: none;
+  max-width: 320px;
+  padding: 4px 8px;
+  border-radius: 16px;
+  background: var(--ag-card);
+  color: var(--ag-secondary-fg);
+  border: var(--ag-hairline) solid var(--ag-glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--ag-glass-highlight),
+    var(--ag-chip-shadow);
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: var(--ag-weight-normal);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+.ag-tip[hidden] {
+  display: none;
+}
+.ag-effort-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ag-effort-list .ag-overlay-item {
+  height: 26.5625px;
+  padding: 4px 8px;
+  line-height: 18.5714px;
+  justify-content: space-between;
+}
+.ag-effort-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-effort-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
 }
 
 /* Context Window popover */
