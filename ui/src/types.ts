@@ -155,6 +155,12 @@ export interface LiveItem {
   payload: Record<string, any>;
 }
 
+export interface AntigravityProject {
+  id: string;
+  name: string;
+  cwd: string;
+}
+
 export interface PendingApproval {
   approval_id: string;
   run_id: string;
@@ -175,6 +181,7 @@ export interface AppStatePayload {
   stream_seq: number;
   runs?: RunSummary[] | null;
   workspace_cwd?: string | null;
+  projects?: AntigravityProject[] | null;
   codex_models?: CodexRegisteredModel[] | null;
   codex_defaults?: CodexDefaults | null;
   server_time_ms: number;

@@ -13,6 +13,7 @@ import {
 } from "./markdown";
 import { StreamRevealEngine } from "./stream_engine";
 import type {
+  AntigravityProject,
   AppStatePayload,
   CodexDefaults,
   CodexRegisteredModel,
@@ -572,8 +573,12 @@ class CodexForgeApp {
   private sessionsMenuOpen = false;
   private hostLocale = typeof navigator !== "undefined" ? navigator.language || "zh-CN" : "zh-CN";
   private workspaceCwd = "";
+  private antigravityProjects: AntigravityProject[] = [];
   private draftCwd = "";
-  private editingDraftCwd = false;
+  private workWithoutProject = false;
+  private projectMenuOpen = false;
+  private projectSearchQuery = "";
+  private addingCustomProject = false;
   private openMenu: "none" | "plus" | "model" | "perms" | "ctx" = "none";
   private modelSubmenuId: string | null = null;
   private codexModels: CodexRegisteredModel[] = [];
@@ -793,6 +798,7 @@ class CodexForgeApp {
       this.serverOffsetMs = data.server_time_ms - Date.now();
     }
     if (Array.isArray(data.runs)) this.runs = data.runs;
+    if (Array.isArray(data.projects)) this.antigravityProjects = data.projects;
     if (typeof data.workspace_cwd === "string" && data.workspace_cwd.trim()) {
       this.workspaceCwd = data.workspace_cwd.trim();
     } else if (Array.isArray(data.runs) && data.runs[0]?.cwd && !this.workspaceCwd) {
@@ -1107,6 +1113,12 @@ class CodexForgeApp {
           this.patchHeader();
           this.patchSessionsPopover();
         }
+        if (this.projectMenuOpen) {
+          this.projectMenuOpen = false;
+          this.addingCustomProject = false;
+          this.projectSearchQuery = "";
+          this.patchPanelTrajectory();
+        }
       }
     });
 
@@ -1169,6 +1181,17 @@ class CodexForgeApp {
         this.sessionsMenuOpen = false;
         this.patchHeader();
         this.patchSessionsPopover();
+      }
+
+      if (
+        this.projectMenuOpen &&
+        !target.closest("#ag-proj-popover") &&
+        !target.closest("[data-edit-cwd]")
+      ) {
+        this.projectMenuOpen = false;
+        this.addingCustomProject = false;
+        this.projectSearchQuery = "";
+        this.patchPanelTrajectory();
       }
 
       const linkEl = target.closest<HTMLElement>("[data-open-link]");
@@ -1268,15 +1291,62 @@ class CodexForgeApp {
 
       const editCwdBtn = target.closest<HTMLElement>("[data-edit-cwd]");
       if (editCwdBtn) {
-        this.editingDraftCwd = !this.editingDraftCwd;
+        this.projectMenuOpen = !this.projectMenuOpen;
+        this.addingCustomProject = false;
+        this.projectSearchQuery = "";
+        if (this.projectMenuOpen) {
+          if (this.sessionsMenuOpen) {
+            this.sessionsMenuOpen = false;
+            this.patchHeader();
+            this.patchSessionsPopover();
+          }
+          if (this.openMenu !== "none") {
+            this.openMenu = "none";
+            this.renderPopover();
+          }
+          void this.pollNow(true, 0);
+        }
         this.patchPanelTrajectory();
-        if (this.editingDraftCwd) {
-          const cwdInp = document.getElementById("ag-empty-cwd-input") as HTMLInputElement | null;
-          if (cwdInp) {
-            cwdInp.focus();
-            cwdInp.select();
+        if (this.projectMenuOpen) {
+          (document.getElementById("ag-proj-search") as HTMLInputElement | null)?.focus();
+        }
+        return;
+      }
+
+      const selectProjBtn = target.closest<HTMLElement>("[data-select-project-cwd]");
+      if (selectProjBtn) {
+        const chosen = selectProjBtn.dataset.selectProjectCwd || "";
+        if (chosen) {
+          this.draftCwd = chosen;
+          this.workWithoutProject = false;
+        }
+        this.projectMenuOpen = false;
+        this.addingCustomProject = false;
+        this.projectSearchQuery = "";
+        this.patchPanelTrajectory();
+        return;
+      }
+
+      if (target.closest("[data-project-new]")) {
+        this.addingCustomProject = !this.addingCustomProject;
+        this.patchProjectPopoverBody();
+        if (this.addingCustomProject) {
+          const inp = document.getElementById("ag-proj-custom-input") as HTMLInputElement | null;
+          if (inp) {
+            inp.focus();
+            inp.select();
           }
         }
+        return;
+      }
+
+      if (target.closest("[data-project-none]")) {
+        this.workWithoutProject = true;
+        this.draftCwd = "";
+        this.projectMenuOpen = false;
+        this.addingCustomProject = false;
+        this.projectSearchQuery = "";
+        this.patchPanelTrajectory();
         return;
       }
 
@@ -1300,7 +1370,7 @@ class CodexForgeApp {
         return;
       }
 
-      if (target.closest("[data-new-chat]") || target.closest("#ag-new-chat-header")) {
+      if (target.closest("[data-new-chat]")) {
         this.sessionsMenuOpen = false;
         this.startNewChatDraft();
         return;
@@ -1935,9 +2005,6 @@ class CodexForgeApp {
             ${count > 0 ? `<span class="ag-subagents-count">${count}</span>` : ""}
             <span class="ag-session-trigger-chev">${icons.chevronDown(14)}</span>
           </button>
-        </div>
-        <div class="ag-header-actions">
-          <button type="button" class="ag-icon-btn" id="ag-new-chat-header" title="New conversation">${icons.plus(15)}</button>
         </div>`;
       return;
     }
@@ -1964,7 +2031,6 @@ class CodexForgeApp {
         }
       </div>
       <div class="ag-header-actions">
-        <button type="button" class="ag-icon-btn" id="ag-new-chat-header" title="New conversation">${icons.plus(15)}</button>
         <button type="button" class="ag-icon-btn ${this.infoOpen ? "is-active" : ""}" id="ag-info-toggle" title="Session details">${icons.info(14)}</button>
       </div>`;
   }
@@ -1997,15 +2063,110 @@ class CodexForgeApp {
   // 1:1 Native Antigravity 2.0 Trajectory Patcher
   // ---------------------------------------------------------------------------
 
+  private normalizePathKey(p: string): string {
+    return (p || "").replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
+  }
+
   private getEffectiveDraftCwd(): string {
-    return (this.draftCwd || this.workspaceCwd || this.runs[0]?.cwd || "").trim();
+    if (this.workWithoutProject) return "";
+    return (
+      this.draftCwd ||
+      this.workspaceCwd ||
+      this.antigravityProjects[0]?.cwd ||
+      this.runs[0]?.cwd ||
+      ""
+    ).trim();
+  }
+
+  private getAvailableProjects(): AntigravityProject[] {
+    const out: AntigravityProject[] = [];
+    const seen = new Set<string>();
+    const pushIfNew = (item: AntigravityProject) => {
+      const k = this.normalizePathKey(item.cwd);
+      if (!k || seen.has(k)) return;
+      seen.add(k);
+      out.push(item);
+    };
+    const activeCwd = this.getEffectiveDraftCwd();
+    const matchedActive = activeCwd
+      ? this.antigravityProjects.find((p) => this.normalizePathKey(p.cwd) === this.normalizePathKey(activeCwd))
+      : undefined;
+    if (matchedActive) {
+      pushIfNew(matchedActive);
+    } else if (activeCwd) {
+      pushIfNew({ id: "current", name: this.getDraftFolderLabel(activeCwd), cwd: activeCwd });
+    }
+    for (const p of this.antigravityProjects) pushIfNew(p);
+    return out;
   }
 
   private getDraftFolderLabel(cwd: string): string {
+    const key = this.normalizePathKey(cwd);
+    const match = this.antigravityProjects.find((p) => this.normalizePathKey(p.cwd) === key);
+    if (match?.name) return match.name;
     const clean = cwd.replace(/[\\/]+$/, "");
     if (!clean) return "Workspace";
     const parts = clean.split(/[\\/]/).filter(Boolean);
     return parts[parts.length - 1] || clean;
+  }
+
+  private buildProjectListHtml(): string {
+    const isZh = /^zh/i.test(this.hostLocale || "");
+    const activeKey = this.workWithoutProject ? "" : this.normalizePathKey(this.getEffectiveDraftCwd());
+    const q = this.projectSearchQuery.trim().toLowerCase();
+    const projects = this.getAvailableProjects().filter((p) => {
+      if (!q) return true;
+      return p.name.toLowerCase().includes(q) || p.cwd.toLowerCase().includes(q);
+    });
+    if (!projects.length) {
+      return `<div class="ag-proj-empty">${isZh ? "未找到匹配项目" : "No matching projects"}</div>`;
+    }
+    return projects
+      .map((p) => {
+        const isSel = Boolean(activeKey) && this.normalizePathKey(p.cwd) === activeKey;
+        return `
+          <button type="button" class="ag-proj-item ${isSel ? "is-selected" : ""}" role="menuitem" data-select-project-cwd="${escapeHtml(p.cwd)}" title="${escapeHtml(p.cwd)}">
+            <span class="ag-proj-item-ico">${icons.folder(16)}</span>
+            <span class="ag-proj-item-name">${escapeHtml(p.name)}</span>
+            ${isSel ? `<span class="ag-proj-item-check">${icons.check(15)}</span>` : ""}
+          </button>`;
+      })
+      .join("");
+  }
+
+  private patchProjectPopoverBody(): void {
+    const listEl = document.getElementById("ag-proj-list");
+    if (listEl) {
+      listEl.innerHTML = this.buildProjectListHtml();
+    }
+    const customHost = document.getElementById("ag-proj-custom-host");
+    if (customHost) {
+      const isZh = /^zh/i.test(this.hostLocale || "");
+      if (this.addingCustomProject) {
+        customHost.innerHTML = `<div class="ag-proj-custom-wrap"><input type="text" id="ag-proj-custom-input" class="ag-proj-custom-input" value="${escapeHtml(this.getEffectiveDraftCwd())}" placeholder="${isZh ? "输入项目绝对路径并回车…" : "Enter folder path & press Enter…"}" /></div>`;
+        const inp = document.getElementById("ag-proj-custom-input") as HTMLInputElement | null;
+        inp?.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            const val = inp.value.trim();
+            if (val) {
+              this.draftCwd = val;
+              this.workWithoutProject = false;
+            }
+            this.addingCustomProject = false;
+            this.projectMenuOpen = false;
+            this.projectSearchQuery = "";
+            this.patchPanelTrajectory();
+          } else if (e.key === "Escape") {
+            e.stopPropagation();
+            this.addingCustomProject = false;
+            this.patchProjectPopoverBody();
+          }
+        });
+      } else {
+        customHost.innerHTML = "";
+      }
+    }
   }
 
   private patchPanelTrajectory(): void {
@@ -2015,43 +2176,65 @@ class CodexForgeApp {
 
     if (!this.run) {
       const cwd = this.getEffectiveDraftCwd();
-      const folderName = this.getDraftFolderLabel(cwd);
       const isZh = /^zh/i.test(this.hostLocale || "");
-      const folderBtn = `<button type="button" class="ag-empty-folder" data-edit-cwd="1" title="${escapeHtml(cwd || folderName)}">${escapeHtml(folderName)}</button>`;
-      const promptLine = isZh
-        ? `我们应该在${folderBtn}中做些什么？`
-        : `What should we do in ${folderBtn}?`;
-      const cwdEditHtml = this.editingDraftCwd
-        ? `<div class="ag-empty-cwd-edit"><input type="text" id="ag-empty-cwd-input" class="ag-empty-cwd-input" value="${escapeHtml(cwd)}" placeholder="${isZh ? "输入工作区绝对路径并回车…" : "Enter workspace path and press Enter…"}" /></div>`
-        : "";
-      const emptySig = `${isZh ? "zh" : "en"}|${cwd}|${this.editingDraftCwd ? "1" : "0"}`;
+      const folderLabel = this.workWithoutProject
+        ? isZh
+          ? "无项目"
+          : "no project"
+        : this.getDraftFolderLabel(cwd);
+      const folderBtn = `<button type="button" class="ag-empty-folder ${this.projectMenuOpen ? "is-open" : ""}" data-edit-cwd="1" title="${escapeHtml(cwd || folderLabel)}">${escapeHtml(folderLabel)}</button>`;
+      const promptLine = this.workWithoutProject
+        ? isZh
+          ? `我们应该在${folderBtn}中做些什么？`
+          : `What should we do with ${folderBtn}?`
+        : isZh
+          ? `我们应该在${folderBtn}中做些什么？`
+          : `What should we do in ${folderBtn}?`;
+
+      const projCountSig = this.antigravityProjects.map((p) => `${p.id}:${p.name}`).join(",");
+      const emptySig = `${isZh ? "zh" : "en"}|${cwd}|${this.workWithoutProject ? 1 : 0}|${this.projectMenuOpen ? 1 : 0}|${projCountSig}`;
       if (emptyHost.dataset.sig !== emptySig) {
         emptyHost.dataset.sig = emptySig;
+        const pickerHtml = this.projectMenuOpen
+          ? `
+            <div class="ag-proj-popover" id="ag-proj-popover" role="menu" aria-label="${isZh ? "选择项目" : "Select project"}">
+              <div class="ag-proj-search-row">
+                <span class="ag-proj-search-ico">${icons.search(15)}</span>
+                <input type="text" id="ag-proj-search" class="ag-proj-search-input" value="${escapeHtml(this.projectSearchQuery)}" placeholder="${isZh ? "搜索项目" : "Search projects"}" autocomplete="off" />
+              </div>
+              <div class="ag-proj-sep"></div>
+              <div class="ag-proj-list-wrap">
+                <div class="ag-proj-list" id="ag-proj-list">${this.buildProjectListHtml()}</div>
+              </div>
+              <div id="ag-proj-custom-host"></div>
+              <div class="ag-proj-sep"></div>
+              <div class="ag-proj-foot">
+                <button type="button" class="ag-proj-foot-btn" data-project-new="1">
+                  <span class="ag-proj-foot-ico">${icons.plus(15)}</span>
+                  <span>${isZh ? "新建项目" : "New project"}</span>
+                </button>
+                <button type="button" class="ag-proj-foot-btn ${this.workWithoutProject ? "is-active" : ""}" data-project-none="1">
+                  <span class="ag-proj-foot-ico">${icons.close(15)}</span>
+                  <span>${isZh ? "不在项目中工作" : "Work without a project"}</span>
+                </button>
+              </div>
+            </div>`
+          : "";
         emptyHost.innerHTML = `
           <div class="ag-empty">
             <div class="ag-empty-ico">${icons.codexCloud(48)}</div>
-            <div class="ag-empty-title">${promptLine}</div>
-            ${cwdEditHtml}
+            <div class="ag-empty-title-wrap">
+              <div class="ag-empty-title">${promptLine}</div>
+              ${pickerHtml}
+            </div>
           </div>`;
-        if (this.editingDraftCwd) {
-          const inp = document.getElementById("ag-empty-cwd-input") as HTMLInputElement | null;
-          const commit = () => {
-            if (!inp) return;
-            const next = inp.value.trim();
-            if (next) this.draftCwd = next;
-            this.editingDraftCwd = false;
-            this.patchPanelTrajectory();
-          };
-          inp?.addEventListener("keydown", (e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              commit();
-            } else if (e.key === "Escape") {
-              this.editingDraftCwd = false;
-              this.patchPanelTrajectory();
-            }
+        if (this.projectMenuOpen) {
+          const searchInp = document.getElementById("ag-proj-search") as HTMLInputElement | null;
+          searchInp?.addEventListener("input", () => {
+            this.projectSearchQuery = searchInp.value;
+            this.patchProjectPopoverBody();
           });
-          inp?.addEventListener("blur", commit);
+          if (this.addingCustomProject) this.patchProjectPopoverBody();
         }
       }
       timelineHost.innerHTML = "";

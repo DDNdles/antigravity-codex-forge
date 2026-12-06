@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -251,6 +252,79 @@ def _model_sort_key(item: dict[str, Any], config_default_model: str) -> tuple[An
     ver_major = -nums[0] if len(nums) >= 1 else 0
     ver_minor = -nums[1] if len(nums) >= 2 else 0
     return (is_cfg, is_gpt, ver_major, ver_minor, low)
+
+
+def _file_uri_to_path(uri: str) -> str:
+    """Convert a file:/// URI from Antigravity project JSON into a local filesystem path."""
+    raw = (uri or "").strip()
+    if not raw:
+        return ""
+    if not raw.lower().startswith("file://"):
+        return os.path.normpath(raw)
+    parsed = urllib.parse.urlparse(raw)
+    decoded = urllib.parse.unquote(parsed.path or "")
+    if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
+        decoded = f"//{parsed.netloc}{decoded}"
+    # Windows drive path comes through as /c:/Users/...
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:/", decoded):
+        decoded = decoded[1:]
+    elif re.match(r"^/[A-Za-z]:/", decoded):
+        decoded = decoded[1:]
+    return os.path.normpath(decoded)
+
+
+def _read_antigravity_projects() -> list[dict[str, str]]:
+    """Discover local Antigravity projects from ~/.gemini/config/projects/*.json."""
+    proj_dir = Path.home() / ".gemini" / "config" / "projects"
+    if not proj_dir.is_dir():
+        return []
+
+    entries: list[tuple[float, dict[str, str]]] = []
+    seen_cwds: set[str] = set()
+    try:
+        json_files = sorted(
+            proj_dir.glob("*.json"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )
+    except Exception:
+        return []
+
+    for fp in json_files:
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        resources = (data.get("projectResources") or {}).get("resources") or []
+        folder_uri = ""
+        for res in resources:
+            if not isinstance(res, dict):
+                continue
+            if isinstance(res.get("gitFolder"), dict) and res["gitFolder"].get("folderUri"):
+                folder_uri = str(res["gitFolder"]["folderUri"])
+                break
+            if isinstance(res.get("folderUri"), str) and res["folderUri"].strip():
+                folder_uri = str(res["folderUri"])
+                break
+        cwd = _file_uri_to_path(folder_uri) if folder_uri else ""
+        if not cwd:
+            continue
+        norm_key = os.path.normcase(os.path.normpath(cwd))
+        if norm_key in seen_cwds:
+            continue
+        seen_cwds.add(norm_key)
+        name = str(data.get("name") or "").strip() or _basename(cwd)
+        pid = str(data.get("id") or fp.stem)
+        try:
+            mtime = fp.stat().st_mtime
+        except Exception:
+            mtime = 0.0
+        entries.append((mtime, {"id": pid, "name": name, "cwd": cwd}))
+
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in entries]
 
 
 def _normalize_approval_policy(policy: Optional[str]) -> str:
@@ -1330,12 +1404,15 @@ class RunManager:
         runs_list = self.store.list_runs(limit=50) if include_runs else None
         include_models = include_runs or int(since_seq or 0) == 0
         models_bundle = self.get_registered_models(force_refresh=False) if include_models else None
+        projects_list = _read_antigravity_projects() if (include_models or not resolved) else None
 
         default_cwd = os.getcwd()
         if not resolved:
             all_runs = runs_list if runs_list is not None else self.store.list_runs(limit=50)
             if all_runs and all_runs[0].get("cwd"):
                 default_cwd = str(all_runs[0]["cwd"])
+            elif projects_list:
+                default_cwd = projects_list[0]["cwd"]
             res_empty: dict[str, Any] = {
                 "has_run": False,
                 "run": None,
@@ -1346,6 +1423,7 @@ class RunManager:
                 "stream_seq": 0,
                 "runs": all_runs,
                 "workspace_cwd": default_cwd,
+                "projects": projects_list or [],
                 "server_time_ms": now_ms(),
             }
             if models_bundle is not None:
@@ -1373,6 +1451,8 @@ class RunManager:
             "workspace_cwd": default_cwd,
             "server_time_ms": now_ms(),
         }
+        if projects_list is not None:
+            res_full["projects"] = projects_list
         if models_bundle is not None:
             res_full["codex_models"] = models_bundle["models"]
             res_full["codex_defaults"] = models_bundle["defaults"]
