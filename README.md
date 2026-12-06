@@ -16,7 +16,13 @@
 </p>
 <p>
   <strong>简体中文</strong> ·
-  <a href=".github/i18n/README.en.md">English</a>
+  <a href=".github/i18n/README.en.md">English</a> ·
+  <a href=".github/i18n/README.ja.md">日本語</a> ·
+  <a href=".github/i18n/README.de.md">Deutsch</a> ·
+  <a href=".github/i18n/README.es.md">Español</a> ·
+  <a href=".github/i18n/README.fr.md">Français</a> ·
+  <a href=".github/i18n/README.pt.md">Português</a> ·
+  <a href=".github/i18n/README.ru.md">Русский</a>
 </p>
 <p>
   <a href="#设计概览">01 设计概览</a> &nbsp;&nbsp;

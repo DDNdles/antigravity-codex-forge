@@ -16,7 +16,13 @@
 </p>
 <p>
   <a href="../../README.md">简体中文</a> ·
-  <strong>English</strong>
+  <strong>English</strong> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.de.md">Deutsch</a> ·
+  <a href="README.es.md">Español</a> ·
+  <a href="README.fr.md">Français</a> ·
+  <a href="README.pt.md">Português</a> ·
+  <a href="README.ru.md">Русский</a>
 </p>
 <p>
   <a href="#overview">01 Overview</a> &nbsp;&nbsp;
