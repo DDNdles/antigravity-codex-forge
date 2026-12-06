@@ -5,8 +5,8 @@ description: >-
   plugin (codex-forge_forge), with 1:1 live streaming UI, persistent thread_id
   reuse, anti-timeout wait continuation, mid-turn steer/interrupt, objective
   verification receipts, and on-demand trace inspection. Use this for normal
-  Codex subagent delegation; for multi-stage 10-point deduction review gating,
-  use the separate `codex-forge-review` skill instead.
+  Codex subagent delegation; for the full multi-stage workflow with 10-point
+  deduction gating, use the separate `codex-forge-workflow` skill instead.
 ---
 
 # Codex Forge — Native Codex Subagent
@@ -34,4 +34,4 @@ Use local `codex app-server --stdio` through the `codex-forge_forge` MCP App ser
 4. **Verify concisely**:
    - Inspect the deterministic **Verification Receipt** returned by `forge_invoke` / `forge_wait_stage` (`files_touched`, `failed_commands`, `suspicious_clues`, `codex_reply_excerpt`).
    - Only call **`forge_search_trace`** / **`forge_read_trace`** when you need to inspect a specific failing command output or file diff.
-   - Stay in pure native subagent mode: do **not** run Grill-Me interviews, force multi-stage splits, or call `forge_record_review` here. (Only use the separate `codex-forge-review` skill if the user explicitly asks for strict multi-stage 10-point deduction gating.)
+   - Stay in pure native subagent mode: do **not** run Grill-Me interviews, force multi-stage splits, or call `forge_record_review` here. (Only use the separate `codex-forge-workflow` skill if the user explicitly asks for the full multi-stage 10-point deduction workflow.)
