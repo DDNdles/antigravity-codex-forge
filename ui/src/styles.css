@@ -62,6 +62,12 @@
   --ag-glass-border: rgb(10 10 12 / 0.115);
   --ag-glass-highlight: rgb(255 255 255 / 1);
   --ag-glass-shadow: 0 14px 34px -10px rgb(10 10 12 / 0.06), 0 2px 6px -1px rgb(10 10 12 / 0.025);
+  --ag-composer-frame: #f9f9f9;
+  --ag-composer-card-bg: #ffffff;
+  --ag-composer-ring: rgb(10 10 12 / 0.067);
+  --ag-composer-inner-ring: rgb(10 10 12 / 0.06);
+  --ag-scroll-thumb: rgb(10 10 12 / 0.16);
+  --ag-scroll-thumb-hover: rgb(10 10 12 / 0.28);
 
   /* Typography scale (native text-* tokens) */
   --ag-text-xs: 11px;
@@ -194,6 +200,12 @@ html.dark {
   --ag-glass-border: rgb(255 255 255 / 0.12);
   --ag-glass-highlight: transparent;
   --ag-glass-shadow: 0 20px 44px -12px rgb(0 0 0 / 0.375), 0 3px 10px -2px rgb(0 0 0 / 0.275);
+  --ag-composer-frame: #141414;
+  --ag-composer-card-bg: #1e1e1e;
+  --ag-composer-ring: rgb(255 255 255 / 0.11);
+  --ag-composer-inner-ring: rgb(255 255 255 / 0.08);
+  --ag-scroll-thumb: rgb(255 255 255 / 0.18);
+  --ag-scroll-thumb-hover: rgb(255 255 255 / 0.3);
 
   --ag-code-fg: color-mix(in oklab, #d4d4d8 65%, #8ab4f8);
   --ag-syn-default: #f8f8f2;
@@ -306,13 +318,13 @@ button:focus:not(:focus-visible) {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgb(10 10 12 / 0.16);
+  background: var(--ag-scroll-thumb);
   border-radius: 9999px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgb(10 10 12 / 0.28);
+  background: var(--ag-scroll-thumb-hover);
   background-clip: padding-box;
   border: 2px solid transparent;
 }
@@ -2054,13 +2066,13 @@ button:focus:not(:focus-visible) {
   gap: 0;
   border: none;
   border-radius: var(--ag-composer-frame-radius);
-  background: #f9f9f9;
+  background: var(--ag-composer-frame);
   box-shadow:
     inset 0 1px 2px 0 rgb(10 10 12 / 0.016),
-    0 0 0 4px #f9f9f9,
-    0 0 0 5px rgb(10 10 12 / 0.067),
-    0 12px 28px -10px rgb(10 10 12 / 0.04),
-    0 2px 6px -1px rgb(10 10 12 / 0.02);
+    0 0 0 4px var(--ag-composer-frame),
+    0 0 0 5px var(--ag-composer-ring),
+    0 12px 28px -10px rgb(0 0 0 / 0.08),
+    0 2px 6px -1px rgb(0 0 0 / 0.04);
   padding: 1px;
   transition: box-shadow 200ms var(--ag-ease-cubic-out);
 }
@@ -2068,22 +2080,22 @@ button:focus:not(:focus-visible) {
 .ag-composer:focus-within {
   box-shadow:
     inset 0 1px 2px 0 rgb(10 10 12 / 0.016),
-    0 0 0 4px #f9f9f9,
-    0 0 0 5px color-mix(in srgb, var(--ag-primary) 40%, transparent),
-    0 12px 28px -10px rgb(10 10 12 / 0.04),
-    0 2px 6px -1px rgb(10 10 12 / 0.02);
+    0 0 0 4px var(--ag-composer-frame),
+    0 0 0 5px color-mix(in srgb, var(--ag-primary) 42%, transparent),
+    0 12px 28px -10px rgb(0 0 0 / 0.08),
+    0 2px 6px -1px rgb(0 0 0 / 0.04);
 }
 
 .ag-composer-card {
   display: flex;
   flex-direction: column;
   border-radius: var(--ag-composer-radius);
-  background: var(--ag-card);
+  background: var(--ag-composer-card-bg);
   box-shadow:
     inset 0 1px 0 var(--ag-glass-highlight),
-    0 0 0 1px rgb(10 10 12 / 0.06),
-    0 2px 6px -1px rgb(10 10 12 / 0.03),
-    0 1px 2px 0 rgb(10 10 12 / 0.02);
+    0 0 0 1px var(--ag-composer-inner-ring),
+    0 2px 6px -1px rgb(0 0 0 / 0.05),
+    0 1px 2px 0 rgb(0 0 0 / 0.03);
   padding: 4px;
 }
 
@@ -2335,9 +2347,7 @@ button:focus:not(:focus-visible) {
   color: var(--ag-fg);
   border-radius: 16px;
   border: var(--ag-hairline) solid var(--ag-glass-border);
-  box-shadow:
-    0 14px 36px -8px rgb(10 10 12 / 0.12),
-    0 4px 12px -2px rgb(10 10 12 / 0.05);
+  box-shadow: var(--ag-glass-shadow);
   padding: 6px;
   text-align: left;
   animation: agProjPopIn 120ms var(--ag-ease-out);
@@ -2974,14 +2984,14 @@ button:focus:not(:focus-visible) {
   display: block;
 }
 .ag-ctx-dot.is-instr {
-  background: rgb(0 0 0 / 0.7);
+  background: color-mix(in srgb, var(--ag-fg) 70%, transparent);
 }
 .ag-ctx-dot.is-conv {
-  background: rgb(0 0 0 / 0.4);
+  background: color-mix(in srgb, var(--ag-fg) 40%, transparent);
 }
 .ag-ctx-dot.is-free {
   background: var(--ag-muted);
-  border: var(--ag-hairline) solid rgb(0 0 0 / 0.3);
+  border: var(--ag-hairline) solid var(--ag-border);
 }
 .ag-ctx-note {
   margin: 0;

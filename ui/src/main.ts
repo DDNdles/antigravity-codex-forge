@@ -1853,8 +1853,8 @@ class CodexForgeApp {
           <div class="ag-ctx-title">Context Window</div>
           <div class="ag-ctx-row"><span>${pct}% used</span><span class="ag-ctx-tokens">${tok(used)} of ${tok(win)} tokens</span></div>
           <div class="ag-ctx-bar">
-            <div style="width:${segPct(cached)}%;background:rgb(0 0 0 / 0.7)"></div>
-            <div style="width:${segPct(conv)}%;background:rgb(0 0 0 / 0.4)"></div>
+            <div style="width:${segPct(cached)}%;background:color-mix(in srgb, var(--ag-fg) 70%, transparent)"></div>
+            <div style="width:${segPct(conv)}%;background:color-mix(in srgb, var(--ag-fg) 40%, transparent)"></div>
           </div>
           <dl class="ag-ctx-legend">
             <span class="ag-ctx-dot is-instr"></span><dt>Instructions and tools</dt><dd>${tok(cached)}</dd>
