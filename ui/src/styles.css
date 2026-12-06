@@ -891,7 +891,7 @@ button:focus:not(:focus-visible) {
 .ag-header {
   flex-shrink: 0;
   height: 36px;
-  padding: 0 8px 0 4px;
+  padding: 0 8px;
   border-bottom: var(--ag-hairline) solid transparent;
   background: var(--ag-bg);
   display: flex;
