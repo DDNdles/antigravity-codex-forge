@@ -1,0 +1,2086 @@
+"""Run / Stage / Round lifecycle manager, Codex notification router, scoring state machine,
+optional non-invasive Git best-so-far snapshots, and human-in-the-loop override controller.
+
+Pure Python 3.13 standard library.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import tomllib
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from .app_server_client import CodexAppServerClient, normalize_sandbox_mode
+from .trace_store import (
+    TraceStore,
+    count_diff_stats,
+    iso_now,
+    now_ms,
+    split_unified_diff_by_file,
+    strip_ansi,
+)
+
+
+def _basename(path_str: str) -> str:
+    if not path_str:
+        return ""
+    norm = path_str.replace("\\", "/").rstrip("/")
+    return norm.rsplit("/", 1)[-1] or norm
+
+
+def _short_cmd(cmd: str, max_len: int = 44) -> str:
+    compact = " ".join((cmd or "").strip().split())
+    if len(compact) <= max_len:
+        return compact
+    return compact[: max_len - 1] + "…"
+
+
+def _describe_command_item(cmd: str, actions: list[dict[str, Any]]) -> tuple[str, str, str]:
+    """Return (verb_kind, summary, active_focus) matching Antigravity native tool labels."""
+    if actions:
+        first = actions[0] if isinstance(actions[0], dict) else {}
+        atype = first.get("type", "unknown")
+        if atype == "read":
+            target = first.get("name") or _basename(str(first.get("path") or "")) or "file"
+            return ("read", f"Read {target}", f"Reading {target}…")
+        if atype == "listFiles":
+            target = first.get("path") or "."
+            return ("list", f"Listed {target}", f"Listing {target}…")
+        if atype == "search":
+            q = first.get("query") or first.get("path") or "workspace"
+            return ("search", f'Searched "{_short_cmd(str(q), 32)}"', f"Searching codebase…")
+    short = _short_cmd(cmd, 48)
+    return ("shell", f"Ran {short}", f"Running {_short_cmd(cmd, 34)}…")
+
+
+def _create_non_invasive_git_ref(cwd: str, run_id: str, stage_id: str, score: float) -> Optional[str]:
+    """Snapshot the current working tree into a hidden Git ref without mutating
+    HEAD, branches, staging index, or `git stash list`."""
+    try:
+        top = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if top.returncode != 0:
+            return None
+        repo_root = top.stdout.strip()
+        if not repo_root:
+            return None
+
+        head_res = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        parent_args = ["-p", head_res.stdout.strip()] if head_res.returncode == 0 and head_res.stdout.strip() else []
+
+        with tempfile.TemporaryDirectory(prefix="codex-forge-idx-") as tmpdir:
+            tmp_index = os.path.join(tmpdir, "index")
+            env = os.environ.copy()
+            env["GIT_INDEX_FILE"] = tmp_index
+
+            # Load HEAD tree into temp index if available, then add working tree
+            if parent_args:
+                subprocess.run(
+                    ["git", "-C", repo_root, "read-tree", parent_args[1]],
+                    env=env,
+                    capture_output=True,
+                    timeout=15,
+                )
+            add_res = subprocess.run(
+                ["git", "-C", repo_root, "add", "-A"],
+                env=env,
+                capture_output=True,
+                timeout=30,
+            )
+            if add_res.returncode != 0:
+                return None
+
+            tree_res = subprocess.run(
+                ["git", "-C", repo_root, "write-tree"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if tree_res.returncode != 0 or not tree_res.stdout.strip():
+                return None
+            tree_sha = tree_res.stdout.strip()
+
+            msg = f"codex-forge best snapshot {run_id} {stage_id} score={score:.2f}"
+            commit_res = subprocess.run(
+                ["git", "-C", repo_root, "commit-tree", tree_sha, *parent_args, "-m", msg],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if commit_res.returncode != 0 or not commit_res.stdout.strip():
+                return None
+            commit_sha = commit_res.stdout.strip()
+
+            safe_run = re.sub(r"[^A-Za-z0-9._-]+", "_", run_id)
+            safe_stage = re.sub(r"[^A-Za-z0-9._-]+", "_", stage_id)
+            ref_name = f"refs/codex-forge/best/{safe_run}/{safe_stage}"
+            upd = subprocess.run(
+                ["git", "-C", repo_root, "update-ref", ref_name, commit_sha],
+                capture_output=True,
+                timeout=10,
+            )
+            if upd.returncode == 0:
+                return f"{ref_name} ({commit_sha[:8]})"
+    except Exception:
+        return None
+    return None
+
+
+def _codex_home_dir() -> Path:
+    env_home = os.environ.get("CODEX_HOME")
+    if env_home and env_home.strip():
+        return Path(env_home.strip())
+    return Path.home() / ".codex"
+
+
+def _read_codex_config_and_catalog() -> dict[str, Any]:
+    """Read local `~/.codex/config.toml` and optional `model_catalog_json` (0ms, stdlib only)."""
+    codex_dir = _codex_home_dir()
+    cfg_path = codex_dir / "config.toml"
+    defaults: dict[str, Any] = {
+        "model": "",
+        "reasoning_effort": "",
+        "sandbox": "workspace-write",
+        "approval_policy": "never",
+        "model_provider": "",
+        "enabled_reasoning_efforts": [],
+        "catalog_models": [],
+    }
+    if not cfg_path.is_file():
+        return defaults
+    try:
+        cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        return defaults
+
+    if isinstance(cfg.get("model"), str):
+        defaults["model"] = cfg["model"].strip()
+    if isinstance(cfg.get("model_reasoning_effort"), str):
+        defaults["reasoning_effort"] = cfg["model_reasoning_effort"].strip()
+    if isinstance(cfg.get("sandbox_mode"), str) and cfg["sandbox_mode"].strip():
+        defaults["sandbox"] = normalize_sandbox_mode(cfg["sandbox_mode"])
+    if isinstance(cfg.get("approval_policy"), str) and cfg["approval_policy"].strip():
+        defaults["approval_policy"] = cfg["approval_policy"].strip()
+    if isinstance(cfg.get("model_provider"), str):
+        defaults["model_provider"] = cfg["model_provider"].strip()
+
+    desktop_cfg = cfg.get("desktop")
+    if isinstance(desktop_cfg, dict) and isinstance(desktop_cfg.get("enabled-reasoning-efforts"), list):
+        defaults["enabled_reasoning_efforts"] = [
+            str(x).strip() for x in desktop_cfg["enabled-reasoning-efforts"] if str(x).strip()
+        ]
+
+    cat_rel = cfg.get("model_catalog_json")
+    if isinstance(cat_rel, str) and cat_rel.strip():
+        cat_path = Path(cat_rel.strip())
+        if not cat_path.is_absolute():
+            cat_path = codex_dir / cat_path
+        if cat_path.is_file():
+            try:
+                raw_cat = json.loads(cat_path.read_text(encoding="utf-8"))
+                models_arr = raw_cat.get("models") if isinstance(raw_cat, dict) else []
+                parsed: list[dict[str, Any]] = []
+                for item in models_arr or []:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("slug") or item.get("model") or item.get("id") or "").strip()
+                    if not mid:
+                        continue
+                    efforts: list[dict[str, str]] = []
+                    for ef in item.get("supported_reasoning_levels") or []:
+                        if isinstance(ef, dict):
+                            val = str(ef.get("effort") or ef.get("reasoningEffort") or "").strip()
+                            if val:
+                                efforts.append({"effort": val, "description": str(ef.get("description") or "").strip()})
+                    parsed.append(
+                        {
+                            "id": mid,
+                            "display_name": str(item.get("display_name") or item.get("displayName") or mid).strip(),
+                            "description": str(item.get("description") or "").strip(),
+                            "is_default": False,
+                            "default_reasoning_effort": str(item.get("default_reasoning_level") or "").strip(),
+                            "supported_reasoning_efforts": efforts,
+                        }
+                    )
+                defaults["catalog_models"] = parsed
+            except Exception:
+                pass
+    return defaults
+
+
+def _clean_model_display(mid: str, raw_display: str) -> tuple[str, str]:
+    """Return (clean_label, provider_tag) for a registered Codex model."""
+    provider_tag = ""
+    if "/" in mid:
+        provider_tag = mid.split("/", 1)[0].strip()
+    label = (raw_display or mid).strip()
+    if "·" in label:
+        head, tail = label.split("·", 1)
+        label = head.strip()
+        if not provider_tag:
+            provider_tag = tail.strip()
+    elif "/" in label:
+        label = label.rsplit("/", 1)[-1].strip()
+    return label or mid, provider_tag
+
+
+def _model_sort_key(item: dict[str, Any], config_default_model: str) -> tuple[Any, ...]:
+    mid = str(item.get("id") or "")
+    low = mid.lower()
+    is_cfg = 0 if (config_default_model and mid == config_default_model) else 1
+    is_gpt = 0 if ("gpt" in low or "o1" in low or "o3" in low or "o4" in low or "codex" in low) else 1
+    nums = [int(n) for n in re.findall(r"\d+", low)]
+    ver_major = -nums[0] if len(nums) >= 1 else 0
+    ver_minor = -nums[1] if len(nums) >= 2 else 0
+    variant_rank = 0 if "sol" in low else (1 if "astra" in low else (2 if "terra" in low else 3))
+    return (is_cfg, is_gpt, ver_major, ver_minor, variant_rank, low)
+
+
+def _normalize_approval_policy(policy: Optional[str]) -> str:
+    p = (policy or "never").strip().lower()
+    if p in ("on-request", "onrequest", "ask", "untrusted"):
+        return "on-request"
+    return "never"
+
+
+class _ActiveTurnState:
+    def __init__(self, run_id: str, stage_id: str, round_num: int) -> None:
+        self.run_id = run_id
+        self.stage_id = stage_id
+        self.round_num = round_num
+        self.turn_id: Optional[str] = None
+        self.started_at_ms: int = now_ms()
+        self.last_activity_ms: int = self.started_at_ms
+        self.done: bool = False
+        self.turn_status: str = "inProgress"
+        self.receipt: Optional[dict[str, Any]] = None
+        self.error_message: Optional[str] = None
+        self.cond = threading.Condition()
+
+
+class RunManager:
+    """Coordinates Codex Forge runs, persistent thread reuse, live notifications, and reviews."""
+
+    def __init__(
+        self,
+        store: TraceStore,
+        client: Optional[CodexAppServerClient] = None,
+        codex_bin: Optional[str] = None,
+    ) -> None:
+        self.store = store
+        self.client = client or CodexAppServerClient(codex_bin=codex_bin)
+        self.client.set_notification_handler(self.handle_notification)
+
+        self._lock = threading.RLock()
+        self._thread_to_run: dict[str, str] = {}
+        self._active_turns: dict[str, _ActiveTurnState] = {}
+        self._last_receipts: dict[str, dict[str, Any]] = {}
+        self._models_cache: Optional[dict[str, Any]] = None
+        self._models_cache_ts: float = 0.0
+        self._user_prefs: dict[str, Optional[str]] = {
+            "model": None,
+            "reasoning_effort": None,
+            "sandbox": None,
+            "approval_policy": None,
+        }
+
+        # Re-hydrate thread_id -> run_id map from persisted runs
+        self._index_existing_runs()
+
+    def get_registered_models(self, force_refresh: bool = False) -> dict[str, Any]:
+        """Return registered Codex models (from live `model/list` or `~/.codex` catalog) and config defaults."""
+        now_t = time.monotonic()
+        with self._lock:
+            if not force_refresh and self._models_cache is not None and (now_t - self._models_cache_ts) < 60.0:
+                return dict(self._models_cache)
+
+        cfg = _read_codex_config_and_catalog()
+        raw_models: list[dict[str, Any]] = []
+        source = "catalog"
+
+        should_query_rpc = force_refresh or bool(getattr(self.client, "is_running", False)) or not cfg["catalog_models"]
+        if should_query_rpc and hasattr(self.client, "model_list"):
+            try:
+                rpc_models = self.client.model_list(include_hidden=False)
+                if rpc_models:
+                    raw_models = rpc_models
+                    source = "app-server"
+            except Exception:
+                pass
+
+        if not raw_models:
+            raw_models = list(cfg["catalog_models"])
+            source = "catalog" if raw_models else "config"
+
+        cfg_default_model = cfg.get("model") or ""
+        if not raw_models and cfg_default_model:
+            raw_models = [
+                {
+                    "id": cfg_default_model,
+                    "display_name": cfg_default_model,
+                    "description": "",
+                    "is_default": True,
+                    "default_reasoning_effort": cfg.get("reasoning_effort") or "medium",
+                    "supported_reasoning_efforts": [
+                        {"effort": e, "description": ""} for e in ("low", "medium", "high", "xhigh", "max")
+                    ],
+                }
+            ]
+
+        cleaned: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for m in raw_models:
+            mid = str(m.get("id") or "").strip()
+            if not mid or mid in seen_ids:
+                continue
+            # Never include Gemini models in the Codex model selector
+            if "gemini" in mid.lower():
+                continue
+            seen_ids.add(mid)
+            label, provider_tag = _clean_model_display(mid, str(m.get("display_name") or mid))
+            efforts = m.get("supported_reasoning_efforts") or []
+            if not efforts:
+                efforts = [{"effort": e, "description": ""} for e in ("low", "medium", "high", "xhigh")]
+            def_eff = str(m.get("default_reasoning_effort") or cfg.get("reasoning_effort") or "medium").strip()
+            low_id = mid.lower()
+            family = "openai" if any(k in low_id for k in ("gpt", "o1", "o3", "o4", "codex")) else "other"
+            cleaned.append(
+                {
+                    "id": mid,
+                    "display_name": label,
+                    "provider_tag": provider_tag,
+                    "family": family,
+                    "description": str(m.get("description") or "").strip(),
+                    "is_default": bool(mid == cfg_default_model or (not cfg_default_model and m.get("is_default"))),
+                    "default_reasoning_effort": def_eff,
+                    "supported_reasoning_efforts": efforts,
+                }
+            )
+
+        cleaned.sort(key=lambda item: _model_sort_key(item, cfg_default_model))
+
+        payload = {
+            "models": cleaned,
+            "defaults": {
+                "model": cfg_default_model or (cleaned[0]["id"] if cleaned else ""),
+                "reasoning_effort": cfg.get("reasoning_effort") or "medium",
+                "sandbox": cfg.get("sandbox") or "workspace-write",
+                "approval_policy": cfg.get("approval_policy") or "never",
+                "model_provider": cfg.get("model_provider") or "codex",
+                "source": source,
+            },
+        }
+        with self._lock:
+            self._models_cache = payload
+            self._models_cache_ts = now_t
+        return dict(payload)
+
+    def update_run_config(
+        self,
+        run_id: str = "",
+        *,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        sandbox: Optional[str] = None,
+        approval_policy: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Update selected model / reasoning effort / sandbox / approval policy for the run and future chats."""
+        clean_model = model.strip() if isinstance(model, str) and model.strip() else None
+        clean_effort = reasoning_effort.strip().lower() if isinstance(reasoning_effort, str) and reasoning_effort.strip() else None
+        clean_sandbox = normalize_sandbox_mode(sandbox) if isinstance(sandbox, str) and sandbox.strip() else None
+        clean_approval = _normalize_approval_policy(approval_policy) if isinstance(approval_policy, str) and approval_policy.strip() else None
+
+        with self._lock:
+            if clean_model is not None:
+                self._user_prefs["model"] = clean_model
+            if clean_effort is not None:
+                self._user_prefs["reasoning_effort"] = clean_effort
+            if clean_sandbox is not None:
+                self._user_prefs["sandbox"] = clean_sandbox
+            if clean_approval is not None:
+                self._user_prefs["approval_policy"] = clean_approval
+
+        resolved = (run_id or "").strip()
+        updated_meta = None
+        if resolved and self.store.load_meta(resolved) is not None:
+            def _apply(m: dict[str, Any]) -> None:
+                if clean_model is not None:
+                    m["model"] = clean_model
+                if clean_effort is not None:
+                    m["reasoning_effort"] = clean_effort
+                if clean_sandbox is not None:
+                    m["sandbox"] = clean_sandbox
+                if clean_approval is not None:
+                    m["approval_policy"] = clean_approval
+
+            updated_meta = self.store.update_meta(resolved, _apply)
+
+        return {
+            "ok": True,
+            "action": "set_config",
+            "run_id": resolved,
+            "model": clean_model or (updated_meta.get("model") if updated_meta else self._user_prefs["model"]),
+            "reasoning_effort": clean_effort or (updated_meta.get("reasoning_effort") if updated_meta else self._user_prefs["reasoning_effort"]),
+            "sandbox": clean_sandbox or (updated_meta.get("sandbox") if updated_meta else self._user_prefs["sandbox"]),
+            "approval_policy": clean_approval or (updated_meta.get("approval_policy") if updated_meta else self._user_prefs["approval_policy"]),
+            "run": updated_meta,
+        }
+
+    def _index_existing_runs(self) -> None:
+        for summary in self.store.list_runs(limit=200):
+            tid = summary.get("thread_id")
+            if tid:
+                self._thread_to_run[tid] = summary["run_id"]
+
+    # ------------------------------------------------------------------
+    # Run Creation & Inspection
+    # ------------------------------------------------------------------
+
+    def create_run(
+        self,
+        title: str,
+        cwd: str,
+        goal: str = "",
+        stages: Optional[list[Any]] = None,
+        *,
+        mode: Optional[str] = None,
+        target_score: float = 9.5,
+        sandbox: Optional[str] = None,
+        approval_policy: Optional[str] = None,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        git_snapshot: bool = False,
+    ) -> dict[str, Any]:
+        run_id = f"run-{time.strftime('%Y%m%d-%H%M%S', time.localtime())}-{uuid.uuid4().hex[:6]}"
+        norm_stages: list[dict[str, Any]] = []
+        for idx, item in enumerate(stages or [], start=1):
+            if isinstance(item, str):
+                norm_stages.append(
+                    {
+                        "stage_id": f"stage-{idx}",
+                        "title": item.strip() or f"Stage {idx}",
+                        "acceptance_criteria": "",
+                        "status": "pending",
+                        "current_round": 0,
+                        "best_score": None,
+                        "latest_score": None,
+                        "best_git_ref": None,
+                        "reviews": [],
+                    }
+                )
+            elif isinstance(item, dict):
+                sid = str(item.get("stage_id") or item.get("id") or f"stage-{idx}").strip()
+                norm_stages.append(
+                    {
+                        "stage_id": sid,
+                        "title": str(item.get("title") or item.get("name") or sid).strip(),
+                        "acceptance_criteria": str(
+                            item.get("acceptance_criteria") or item.get("criteria") or item.get("description") or ""
+                        ).strip(),
+                        "status": "pending",
+                        "current_round": 0,
+                        "best_score": None,
+                        "latest_score": None,
+                        "best_git_ref": None,
+                        "reviews": [],
+                    }
+                )
+
+        raw_mode = (mode or "").strip().lower()
+        if raw_mode in ("review_preset", "review", "forge", "milestone"):
+            effective_mode = "review_preset"
+        elif raw_mode in ("subagent", "native", "default", "chat"):
+            effective_mode = "subagent"
+        else:
+            effective_mode = "review_preset" if len(norm_stages) > 1 else "subagent"
+
+        if not norm_stages:
+            norm_stages.append(
+                {
+                    "stage_id": "stage-1",
+                    "title": (title.strip() or "Task") if effective_mode == "subagent" else (title.strip() or "Stage 1"),
+                    "acceptance_criteria": goal.strip(),
+                    "status": "pending",
+                    "current_round": 0,
+                    "best_score": None,
+                    "latest_score": None,
+                    "best_git_ref": None,
+                    "reviews": [],
+                }
+            )
+
+        cfg = _read_codex_config_and_catalog()
+        with self._lock:
+            pref_sandbox = self._user_prefs.get("sandbox")
+            pref_approval = self._user_prefs.get("approval_policy")
+            pref_model = self._user_prefs.get("model")
+            pref_effort = self._user_prefs.get("reasoning_effort")
+
+        eff_sandbox = normalize_sandbox_mode(sandbox or pref_sandbox or cfg.get("sandbox") or "workspace-write")
+        eff_approval = _normalize_approval_policy(approval_policy or pref_approval or cfg.get("approval_policy") or "never")
+        eff_model = model or pref_model or cfg.get("model") or None
+        eff_effort = reasoning_effort or pref_effort or cfg.get("reasoning_effort") or None
+
+        meta: dict[str, Any] = {
+            "run_id": run_id,
+            "mode": effective_mode,
+            "title": title.strip() or "Codex Subagent",
+            "cwd": os.path.abspath(cwd) if cwd else os.getcwd(),
+            "goal": goal.strip(),
+            "target_score": round(max(0.0, min(10.0, float(target_score))), 2),
+            "sandbox": eff_sandbox,
+            "approval_policy": eff_approval,
+            "model": eff_model,
+            "reasoning_effort": eff_effort,
+            "git_snapshot": bool(git_snapshot),
+            "thread_id": None,
+            "status": "created",
+            "active_stage_id": norm_stages[0]["stage_id"],
+            "active_round": 0,
+            "active_turn_id": None,
+            "active_focus": "Ready" if effective_mode == "subagent" else "Ready to dispatch Stage 1",
+            "turn_started_at_ms": None,
+            "plan_steps": [],
+            "token_usage": {},
+            "stages": norm_stages,
+            "created_at": iso_now(),
+            "created_at_ms": now_ms(),
+            "updated_at": iso_now(),
+            "updated_at_ms": now_ms(),
+        }
+        saved = self.store.save_meta(meta)
+        return saved
+
+    def invoke_subagent(
+        self,
+        prompt: str,
+        *,
+        run_id: str = "",
+        title: str = "",
+        cwd: str = "",
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        sandbox: Optional[str] = None,
+        approval_policy: Optional[str] = None,
+        wait_sec: float = 120.0,
+    ) -> dict[str, Any]:
+        """Default Antigravity native subagent entrypoint:
+        - Without `run_id`: spawns a fresh persistent Codex subagent (`mode='subagent'`) and runs `prompt`.
+        - With `run_id`: sends a follow-up turn to that existing subagent's persistent `thread_id`.
+        """
+        text = (prompt or "").strip()
+        if not text:
+            raise ValueError("Prompt cannot be empty.")
+
+        resolved = (run_id or "").strip()
+        meta = self.store.load_meta(resolved) if resolved else None
+        if resolved and meta is None:
+            raise KeyError(f"Unknown run_id: {resolved}")
+
+        if meta is None:
+            short_title = (title or "").strip() or text.splitlines()[0].strip()[:48] or "Codex Subagent"
+            meta = self.create_run(
+                title=short_title,
+                cwd=cwd or os.getcwd(),
+                goal=text,
+                stages=None,
+                mode="subagent",
+                sandbox=sandbox,
+                approval_policy=approval_policy,
+                model=model,
+                reasoning_effort=reasoning_effort,
+            )
+            resolved = meta["run_id"]
+        elif any(v is not None for v in (model, reasoning_effort, sandbox, approval_policy)):
+            self.update_run_config(
+                resolved,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                sandbox=sandbox,
+                approval_policy=approval_policy,
+            )
+
+        stage_id = meta.get("active_stage_id") or meta["stages"][0]["stage_id"]
+        return self.run_stage(
+            run_id=resolved,
+            stage_id=stage_id,
+            prompt=text,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            sandbox=sandbox,
+            wait_sec=wait_sec,
+            prompt_source="gemini",
+        )
+
+    def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        return self.store.load_meta(run_id)
+
+    def resolve_run_id(self, run_id: str = "") -> Optional[str]:
+        if run_id:
+            if self.store.load_meta(run_id) is not None:
+                return run_id
+            return None
+        runs = self.store.list_runs(limit=1)
+        return runs[0]["run_id"] if runs else None
+
+    # ------------------------------------------------------------------
+    # Stage Execution & Non-Timeout Continuation Wait
+    # ------------------------------------------------------------------
+
+    def run_stage(
+        self,
+        run_id: str,
+        stage_id: str,
+        prompt: str,
+        *,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        sandbox: Optional[str] = None,
+        wait_sec: float = 120.0,
+        prompt_source: str = "gemini",
+    ) -> dict[str, Any]:
+        meta = self.store.load_meta(run_id)
+        if meta is None:
+            raise KeyError(f"Unknown run_id: {run_id}")
+
+        with self._lock:
+            existing_turn = self._active_turns.get(run_id)
+            if existing_turn is not None and not existing_turn.done:
+                return self._build_running_snapshot(run_id, existing_turn)
+
+        # Find or resolve stage (stage_id optional in default subagent mode)
+        stage_ids = [s["stage_id"] for s in meta["stages"]]
+        if not stage_id:
+            stage_id = meta.get("active_stage_id") or stage_ids[0]
+        if stage_id not in stage_ids:
+            raise KeyError(f"Unknown stage_id `{stage_id}` in run `{run_id}`. Available: {stage_ids}")
+
+        effective_sandbox = normalize_sandbox_mode(sandbox or meta.get("sandbox") or "workspace-write")
+        effective_approval = _normalize_approval_policy(meta.get("approval_policy") or "never")
+        effective_model = model or meta.get("model")
+        effective_effort = reasoning_effort or meta.get("reasoning_effort")
+        cwd = meta["cwd"]
+
+        # Ensure persistent thread_id (NEVER reset or discard thread across stages/rounds!)
+        thread_id = meta.get("thread_id")
+        if not thread_id:
+            start_res = self.client.thread_start(
+                cwd=cwd,
+                sandbox=effective_sandbox,
+                model=effective_model,
+                approval_policy=effective_approval,
+            )
+            thread_id = start_res["thread_id"]
+            if not effective_model and start_res.get("model"):
+                effective_model = start_res["model"]
+        else:
+            self.client.thread_resume(
+                thread_id=thread_id,
+                cwd=cwd,
+                sandbox=effective_sandbox,
+                model=effective_model,
+                approval_policy=effective_approval,
+            )
+
+        round_num = 1
+
+        def _prepare(m: dict[str, Any]) -> None:
+            nonlocal round_num
+            m["thread_id"] = thread_id
+            if effective_model:
+                m["model"] = effective_model
+            if effective_effort:
+                m["reasoning_effort"] = effective_effort
+            m["status"] = "running"
+            m["active_stage_id"] = stage_id
+            m["active_focus"] = f"Starting {stage_id}…"
+            m["turn_started_at_ms"] = now_ms()
+            m["plan_steps"] = []
+            for st in m["stages"]:
+                if st["stage_id"] == stage_id:
+                    st["current_round"] = int(st.get("current_round") or 0) + 1
+                    round_num = st["current_round"]
+                    st["status"] = "running"
+                    break
+            m["active_round"] = round_num
+
+        self.store.update_meta(run_id, _prepare)
+
+        turn_state = _ActiveTurnState(run_id, stage_id, round_num)
+        with self._lock:
+            self._thread_to_run[thread_id] = run_id
+            self._active_turns[run_id] = turn_state
+
+        self.store.clear_live_items(run_id)
+        self.store.append_event(
+            run_id,
+            stage_id,
+            round_num,
+            "stage_prompt",
+            f"Dispatched {stage_id} · Round {round_num}",
+            {
+                "prompt": prompt,
+                "source": prompt_source,
+                "model": effective_model,
+                "effort": effective_effort,
+                "sandbox": effective_sandbox,
+            },
+            status="completed",
+        )
+
+        # Dispatch turn/start on the persistent thread_id
+        try:
+            turn_res = self.client.turn_start(
+                thread_id=thread_id,
+                text=prompt,
+                cwd=cwd,
+                model=effective_model,
+                effort=effective_effort,
+                sandbox=effective_sandbox,
+                approval_policy=effective_approval,
+            )
+        except Exception as exc:
+            self._abort_turn_start(run_id, stage_id, round_num, turn_state, str(exc))
+            raise
+
+        tid_returned = turn_res.get("turn_id")
+        if tid_returned:
+            with turn_state.cond:
+                turn_state.turn_id = tid_returned
+            self.store.update_meta(run_id, lambda m: m.__setitem__("active_turn_id", tid_returned))
+
+        return self._wait_for_turn(run_id, turn_state, wait_sec=wait_sec)
+
+    def _abort_turn_start(
+        self,
+        run_id: str,
+        stage_id: str,
+        round_num: int,
+        turn_state: _ActiveTurnState,
+        error_text: str,
+    ) -> None:
+        self.store.append_event(
+            run_id,
+            stage_id,
+            round_num,
+            "error",
+            f"turn/start failed: {error_text[:160]}",
+            {"message": error_text},
+            status="failed",
+        )
+        with turn_state.cond:
+            turn_state.done = True
+            turn_state.turn_status = "failed"
+            turn_state.error_message = error_text
+            turn_state.cond.notify_all()
+        self.store.update_meta(
+            run_id,
+            lambda m: (
+                m.__setitem__("status", "failed"),
+                m.__setitem__("active_focus", f"Failed: {error_text[:80]}"),
+            ),
+        )
+
+    def wait_stage(self, run_id: str, wait_sec: float = 120.0) -> dict[str, Any]:
+        meta = self.store.load_meta(run_id)
+        if meta is None:
+            raise KeyError(f"Unknown run_id: {run_id}")
+
+        with self._lock:
+            turn_state = self._active_turns.get(run_id)
+            cached_receipt = self._last_receipts.get(run_id)
+
+        if turn_state is not None:
+            return self._wait_for_turn(run_id, turn_state, wait_sec=wait_sec)
+
+        if cached_receipt is not None:
+            return {
+                "status": "completed",
+                "run_id": run_id,
+                "stage_id": cached_receipt["stage_id"],
+                "round": cached_receipt["round"],
+                "thread_id": meta.get("thread_id"),
+                "receipt": cached_receipt,
+            }
+
+        # Fallback: rebuild receipt for active stage/round if already finished
+        stage_id = meta.get("active_stage_id") or meta["stages"][0]["stage_id"]
+        round_num = int(meta.get("active_round") or 0)
+        if round_num > 0:
+            receipt = self.store.build_verification_receipt(
+                run_id, stage_id, round_num, meta["cwd"], turn_status=meta.get("status", "completed")
+            )
+            return {
+                "status": meta.get("status", "awaiting_review"),
+                "run_id": run_id,
+                "stage_id": stage_id,
+                "round": round_num,
+                "thread_id": meta.get("thread_id"),
+                "receipt": receipt,
+            }
+
+        return {
+            "status": meta.get("status", "created"),
+            "run_id": run_id,
+            "stage_id": stage_id,
+            "round": round_num,
+            "thread_id": meta.get("thread_id"),
+            "message": "No stage has been started yet.",
+        }
+
+    def _wait_for_turn(
+        self, run_id: str, turn_state: _ActiveTurnState, wait_sec: float = 120.0
+    ) -> dict[str, Any]:
+        wait_window = max(0.2, min(float(wait_sec or 120.0), 300.0))
+        deadline = time.monotonic() + wait_window
+
+        with turn_state.cond:
+            while not turn_state.done:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                turn_state.cond.wait(timeout=min(remaining, 1.0))
+
+            if turn_state.done:
+                meta = self.store.load_meta(run_id) or {}
+                stage_status = "awaiting_review"
+                for st in meta.get("stages") or []:
+                    if st["stage_id"] == turn_state.stage_id:
+                        stage_status = st.get("status", "awaiting_review")
+                        break
+                return {
+                    "status": "completed",
+                    "turn_status": turn_state.turn_status,
+                    "stage_status": stage_status,
+                    "run_id": run_id,
+                    "stage_id": turn_state.stage_id,
+                    "round": turn_state.round_num,
+                    "thread_id": meta.get("thread_id"),
+                    "receipt": turn_state.receipt,
+                }
+
+        return self._build_running_snapshot(run_id, turn_state)
+
+    def _build_running_snapshot(self, run_id: str, turn_state: _ActiveTurnState) -> dict[str, Any]:
+        meta = self.store.load_meta(run_id) or {}
+        events = self.store.load_events(run_id, stage_id=turn_state.stage_id, round_num=turn_state.round_num)
+        _, live_items = self.store.get_live_snapshot(run_id)
+        recent = [
+            {
+                "event_id": ev["event_id"],
+                "kind": ev["kind"],
+                "summary": ev["summary"],
+                "status": ev["status"],
+            }
+            for ev in events[-6:]
+        ]
+        elapsed_sec = round((now_ms() - turn_state.started_at_ms) / 1000.0, 1)
+        return {
+            "status": "running",
+            "run_id": run_id,
+            "stage_id": turn_state.stage_id,
+            "round": turn_state.round_num,
+            "thread_id": meta.get("thread_id"),
+            "turn_id": turn_state.turn_id,
+            "elapsed_sec": elapsed_sec,
+            "active_focus": meta.get("active_focus", "Working…"),
+            "events_so_far": len(events),
+            "live_items_count": len(live_items),
+            "recent_steps": recent,
+            "next_action": "Stage is still running on Codex. Call forge_wait_stage(run_id=...) to continue waiting without timing out.",
+        }
+
+    # ------------------------------------------------------------------
+    # Review Recording (10-Point Deduction Scoring)
+    # ------------------------------------------------------------------
+
+    def record_review(
+        self,
+        run_id: str,
+        stage_id: str,
+        score: float,
+        deductions: list[dict[str, Any]],
+        verdict: str,
+        note: str = "",
+    ) -> dict[str, Any]:
+        meta = self.store.load_meta(run_id)
+        if meta is None:
+            raise KeyError(f"Unknown run_id: {run_id}")
+
+        clean_score = round(max(0.0, min(10.0, float(score))), 2)
+        target_score = float(meta.get("target_score", 9.5))
+        norm_verdict = str(verdict or "").strip().lower()
+        if norm_verdict not in ("pass", "revise"):
+            norm_verdict = "pass" if clean_score >= target_score else "revise"
+
+        norm_deductions: list[dict[str, Any]] = []
+        for d in deductions or []:
+            if isinstance(d, dict):
+                pts = abs(float(d.get("points") or 0.0))
+                norm_deductions.append(
+                    {
+                        "points": round(pts, 2),
+                        "location": str(d.get("location") or "").strip(),
+                        "reason": str(d.get("reason") or "").strip(),
+                    }
+                )
+            elif isinstance(d, str) and d.strip():
+                norm_deductions.append({"points": 0.0, "location": "", "reason": d.strip()})
+
+        review_round = 1
+        is_new_best = False
+        best_git_ref: Optional[str] = None
+        next_stage_id: Optional[str] = None
+
+        # Pre-check whether this creates a new high score for optional git snapshot
+        for st in meta["stages"]:
+            if st["stage_id"] == stage_id:
+                review_round = max(1, int(st.get("current_round") or 1))
+                prev_best = st.get("best_score")
+                if prev_best is None or clean_score > float(prev_best):
+                    is_new_best = True
+                break
+        else:
+            raise KeyError(f"Unknown stage_id `{stage_id}` in run `{run_id}`")
+
+        if is_new_best and meta.get("git_snapshot"):
+            best_git_ref = _create_non_invasive_git_ref(meta["cwd"], run_id, stage_id, clean_score)
+
+        review_entry = {
+            "round": review_round,
+            "score": clean_score,
+            "target_score": target_score,
+            "verdict": norm_verdict,
+            "deductions": norm_deductions,
+            "note": str(note or "").strip(),
+            "best_git_ref": best_git_ref,
+            "timestamp": iso_now(),
+            "ts_ms": now_ms(),
+        }
+
+        def _apply(m: dict[str, Any]) -> None:
+            nonlocal next_stage_id
+            m["mode"] = "review_preset"
+            for idx, st in enumerate(m["stages"]):
+                if st["stage_id"] == stage_id:
+                    st.setdefault("reviews", []).append(review_entry)
+                    st["latest_score"] = clean_score
+                    if st.get("best_score") is None or clean_score > float(st["best_score"]):
+                        st["best_score"] = clean_score
+                        if best_git_ref:
+                            st["best_git_ref"] = best_git_ref
+                    if norm_verdict == "pass":
+                        st["status"] = "passed"
+                        # Locate next pending stage
+                        for nxt in m["stages"][idx + 1 :]:
+                            if nxt.get("status") not in ("passed", "user_approved"):
+                                next_stage_id = nxt["stage_id"]
+                                break
+                    else:
+                        if st.get("status") != "user_approved":
+                            st["status"] = "awaiting_review"
+                    break
+
+            all_done = all(s.get("status") in ("passed", "user_approved") for s in m["stages"])
+            if all_done:
+                m["status"] = "completed"
+                m["active_focus"] = f"Completed · Final score {clean_score:.1f}/10"
+            elif norm_verdict == "pass" and next_stage_id:
+                m["status"] = "awaiting_review"
+                m["active_stage_id"] = next_stage_id
+                m["active_focus"] = f"{stage_id} passed ({clean_score:.1f}) · Ready for {next_stage_id}"
+            else:
+                m["status"] = "awaiting_review"
+                m["active_focus"] = f"{stage_id} scored {clean_score:.1f}/{target_score:.1f} · Revise"
+
+        updated = self.store.update_meta(run_id, _apply)
+        self.store.append_event(
+            run_id,
+            stage_id,
+            review_round,
+            "review",
+            f"Gemini Review · {clean_score:.1f}/10 ({'Passed' if norm_verdict == 'pass' else 'Revise'})",
+            review_entry,
+            status="completed",
+        )
+
+        return {
+            "run_id": run_id,
+            "stage_id": stage_id,
+            "round": review_round,
+            "score": clean_score,
+            "target_score": target_score,
+            "verdict": norm_verdict,
+            "deductions_count": len(norm_deductions),
+            "best_git_ref": best_git_ref,
+            "run_status": updated["status"],
+            "next_stage_id": next_stage_id,
+            "all_stages_done": updated["status"] == "completed",
+        }
+
+    # ------------------------------------------------------------------
+    # Mid-Turn Steer, Interrupt & Human Early Approval
+    # ------------------------------------------------------------------
+
+    def steer(
+        self,
+        run_id: str,
+        action: str = "steer",
+        message: str = "",
+        source: str = "gemini",
+    ) -> dict[str, Any]:
+        meta = self.store.load_meta(run_id)
+        if meta is None:
+            raise KeyError(f"Unknown run_id: {run_id}")
+
+        act = str(action or "steer").strip().lower()
+        thread_id = meta.get("thread_id")
+        stage_id = meta.get("active_stage_id")
+        round_num = int(meta.get("active_round") or 0)
+
+        with self._lock:
+            turn_state = self._active_turns.get(run_id)
+        turn_id = (turn_state.turn_id if turn_state else None) or meta.get("active_turn_id")
+
+        if act == "approve_now":
+            return self._approve_now(run_id, stage_id, round_num, message, thread_id, turn_id, turn_state)
+
+        if not thread_id or not turn_id or (turn_state is not None and turn_state.done):
+            return {
+                "ok": False,
+                "action": act,
+                "run_id": run_id,
+                "error": "No active running Codex turn to steer or interrupt.",
+            }
+
+        if act == "interrupt":
+            res = self.client.turn_interrupt(thread_id=thread_id, turn_id=turn_id)
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "interrupt",
+                f"Interrupted turn ({source})",
+                {"source": source, "message": message, "turn_id": turn_id},
+                turn_id=turn_id,
+                status="completed",
+            )
+            self.store.update_meta(run_id, lambda m: m.__setitem__("active_focus", "Interrupting turn…"))
+            return {"ok": True, "action": "interrupt", "run_id": run_id, "turn_id": turn_id, "result": res}
+
+        if not message or not message.strip():
+            return {"ok": False, "action": "steer", "run_id": run_id, "error": "Steer message cannot be empty."}
+
+        res = self.client.turn_steer(
+            thread_id=thread_id,
+            expected_turn_id=turn_id,
+            text=message.strip(),
+        )
+        self.store.append_event(
+            run_id,
+            stage_id,
+            round_num,
+            "steer",
+            f"Steered Codex ({source}): {message.strip()[:80]}",
+            {"source": source, "message": message.strip(), "turn_id": turn_id},
+            turn_id=turn_id,
+            status="completed",
+        )
+        self.store.update_meta(run_id, lambda m: m.__setitem__("active_focus", "Applying live steer…"))
+        return {"ok": True, "action": "steer", "run_id": run_id, "turn_id": turn_id, "result": res}
+
+    def _approve_now(
+        self,
+        run_id: str,
+        stage_id: Optional[str],
+        round_num: int,
+        message: str,
+        thread_id: Optional[str],
+        turn_id: Optional[str],
+        turn_state: Optional[_ActiveTurnState],
+    ) -> dict[str, Any]:
+        # Interrupt active turn if still running
+        if thread_id and turn_id and turn_state is not None and not turn_state.done:
+            try:
+                self.client.turn_interrupt(thread_id=thread_id, turn_id=turn_id)
+            except Exception:
+                pass
+
+        next_stage_id: Optional[str] = None
+
+        def _mark(m: dict[str, Any]) -> None:
+            nonlocal next_stage_id
+            for idx, st in enumerate(m["stages"]):
+                if st["stage_id"] == stage_id:
+                    st["status"] = "user_approved"
+                    for nxt in m["stages"][idx + 1 :]:
+                        if nxt.get("status") not in ("passed", "user_approved"):
+                            next_stage_id = nxt["stage_id"]
+                            break
+                    break
+            all_done = all(s.get("status") in ("passed", "user_approved") for s in m["stages"])
+            if all_done:
+                m["status"] = "completed"
+                m["active_focus"] = "Approved by user · Run complete"
+            else:
+                m["status"] = "awaiting_review"
+                if next_stage_id:
+                    m["active_stage_id"] = next_stage_id
+                m["active_focus"] = f"{stage_id} approved by user"
+
+        updated = self.store.update_meta(run_id, _mark)
+        self.store.append_event(
+            run_id,
+            stage_id,
+            round_num,
+            "user_approve",
+            f"User approved {stage_id} early",
+            {"stage_id": stage_id, "note": message.strip(), "next_stage_id": next_stage_id},
+            status="completed",
+        )
+        return {
+            "ok": True,
+            "action": "approve_now",
+            "run_id": run_id,
+            "stage_id": stage_id,
+            "next_stage_id": next_stage_id,
+            "run_status": updated["status"],
+        }
+
+    def chat_followup(
+        self,
+        run_id: str,
+        message: str,
+        *,
+        cwd: str = "",
+        force_new: bool = False,
+        model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
+        sandbox: Optional[str] = None,
+        approval_policy: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Direct interactive conversation with Codex from the UI composer.
+        - If a turn is running on run_id, injects live turn/steer.
+        - Otherwise dispatches a background turn on the persistent thread_id (or creates a new chat run).
+        """
+        text = (message or "").strip()
+        if not text:
+            return {"ok": False, "action": "chat", "error": "Message cannot be empty."}
+
+        with self._lock:
+            pref_model = model or self._user_prefs.get("model")
+            pref_effort = reasoning_effort or self._user_prefs.get("reasoning_effort")
+            pref_sandbox = sandbox or self._user_prefs.get("sandbox")
+            pref_approval = approval_policy or self._user_prefs.get("approval_policy")
+
+        target_run_id = "" if force_new else (run_id or "").strip()
+        meta = self.store.load_meta(target_run_id) if target_run_id else None
+
+        if meta is not None:
+            with self._lock:
+                active = self._active_turns.get(target_run_id)
+            if active is not None and not active.done:
+                return self.steer(target_run_id, action="steer", message=text, source="user")
+            if any(v is not None for v in (model, reasoning_effort, sandbox, approval_policy)):
+                self.update_run_config(
+                    target_run_id,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    sandbox=sandbox,
+                    approval_policy=approval_policy,
+                )
+            stage_id = meta.get("active_stage_id") or meta["stages"][0]["stage_id"]
+        else:
+            effective_cwd = cwd.strip() if cwd and cwd.strip() else ""
+            if not effective_cwd:
+                latest_runs = self.store.list_runs(limit=1)
+                if latest_runs and latest_runs[0].get("cwd"):
+                    effective_cwd = str(latest_runs[0]["cwd"])
+                else:
+                    effective_cwd = os.getcwd()
+            cfg = _read_codex_config_and_catalog()
+            short_title = text.splitlines()[0].strip()[:44] or "Codex Conversation"
+            created = self.create_run(
+                title=short_title,
+                cwd=effective_cwd,
+                goal=text,
+                stages=[{"stage_id": "stage-1", "title": "Conversation", "acceptance_criteria": ""}],
+                mode="subagent",
+                target_score=9.5,
+                sandbox=pref_sandbox or cfg.get("sandbox") or "workspace-write",
+                approval_policy=pref_approval or cfg.get("approval_policy") or "never",
+                model=pref_model or cfg.get("model") or None,
+                reasoning_effort=pref_effort or cfg.get("reasoning_effort") or None,
+            )
+            target_run_id = created["run_id"]
+            stage_id = "stage-1"
+
+        def _bg() -> None:
+            try:
+                self.run_stage(
+                    target_run_id,
+                    stage_id,
+                    text,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    sandbox=sandbox,
+                    wait_sec=300.0,
+                    prompt_source="user",
+                )
+            except Exception as exc:
+                self.store.append_event(
+                    target_run_id,
+                    stage_id,
+                    0,
+                    "error",
+                    f"Chat turn error: {str(exc)[:140]}",
+                    {"message": str(exc)},
+                    status="failed",
+                )
+
+        t = threading.Thread(target=_bg, name=f"codex-chat-{target_run_id[-6:]}", daemon=True)
+        t.start()
+        return {
+            "ok": True,
+            "action": "new_chat" if force_new or meta is None else "chat",
+            "run_id": target_run_id,
+            "stage_id": stage_id,
+        }
+
+    # ------------------------------------------------------------------
+    # Frontend State Snapshot (0 Model Tokens, Push-Grade Long-Poll Streaming)
+    # ------------------------------------------------------------------
+
+    def get_app_state(
+        self,
+        run_id: str = "",
+        since_seq: int = 0,
+        include_runs: bool = False,
+        since_stream_seq: int = 0,
+        wait_ms: int = 0,
+    ) -> dict[str, Any]:
+        resolved = self.resolve_run_id(run_id)
+        if wait_ms and int(wait_ms) > 0:
+            self.store.wait_for_change(
+                resolved,
+                since_seq=int(since_seq or 0),
+                since_stream_seq=int(since_stream_seq or 0),
+                wait_ms=int(wait_ms),
+            )
+            if not resolved:
+                resolved = self.resolve_run_id(run_id)
+
+        runs_list = self.store.list_runs(limit=50) if include_runs else None
+        include_models = include_runs or int(since_seq or 0) == 0
+        models_bundle = self.get_registered_models(force_refresh=False) if include_models else None
+
+        if not resolved:
+            res_empty: dict[str, Any] = {
+                "has_run": False,
+                "run": None,
+                "events": [],
+                "live_items": [],
+                "latest_seq": 0,
+                "stream_seq": 0,
+                "runs": runs_list if runs_list is not None else self.store.list_runs(limit=50),
+                "server_time_ms": now_ms(),
+            }
+            if models_bundle is not None:
+                res_empty["codex_models"] = models_bundle["models"]
+                res_empty["codex_defaults"] = models_bundle["defaults"]
+            return res_empty
+
+        meta = self.store.load_meta(resolved)
+        events = self.store.load_events(resolved, since_seq=int(since_seq or 0))
+        # Trim very large command outputs in bulk polling payload (UI can expand via forge_app_read_event)
+        compact_events = [self._compact_event_for_ui(ev) for ev in events]
+        stream_seq, live_items = self.store.get_live_snapshot(resolved)
+
+        res_full: dict[str, Any] = {
+            "has_run": True,
+            "run": meta,
+            "events": compact_events,
+            "live_items": live_items,
+            "latest_seq": self.store.latest_seq(resolved),
+            "stream_seq": stream_seq,
+            "runs": runs_list,
+            "server_time_ms": now_ms(),
+        }
+        if models_bundle is not None:
+            res_full["codex_models"] = models_bundle["models"]
+            res_full["codex_defaults"] = models_bundle["defaults"]
+        return res_full
+
+    @staticmethod
+    def _compact_event_for_ui(ev: dict[str, Any]) -> dict[str, Any]:
+        if ev.get("kind") != "command":
+            return ev
+        payload = ev.get("payload") or {}
+        out = str(payload.get("output") or "")
+        if len(out) <= 12000:
+            return ev
+        cloned = dict(ev)
+        cp = dict(payload)
+        cp["output"] = out[:4000] + "\n… [truncated — click Load Full Output] …\n" + out[-6000:]
+        cp["output_truncated"] = True
+        cp["output_total_chars"] = len(out)
+        cloned["payload"] = cp
+        return cloned
+
+    # ------------------------------------------------------------------
+    # Real-Time Codex App-Server Notification Router
+    # ------------------------------------------------------------------
+
+    def handle_notification(self, method: str, params: dict[str, Any]) -> None:
+        if method == "codex-forge/serverRequestHandled":
+            inner = params.get("params") or {}
+            thread_id = inner.get("threadId")
+            run_id = self._lookup_run_for_thread(thread_id)
+            if run_id:
+                stage_id, round_num, turn_id = self._turn_context(run_id, inner.get("turnId"))
+                self.store.append_event(
+                    run_id,
+                    stage_id,
+                    round_num,
+                    "approval",
+                    f"Auto-approved {params.get('method', 'request')}",
+                    {"method": params.get("method"), "response": params.get("response")},
+                    turn_id=turn_id,
+                    status="completed",
+                )
+            return
+
+        thread_id = params.get("threadId")
+        if not thread_id and isinstance(params.get("thread"), dict):
+            thread_id = params["thread"].get("id")
+        run_id = self._lookup_run_for_thread(thread_id)
+        if not run_id:
+            return
+
+        turn_id_param = params.get("turnId")
+        if not turn_id_param and isinstance(params.get("turn"), dict):
+            turn_id_param = params["turn"].get("id")
+
+        stage_id, round_num, turn_id = self._turn_context(run_id, turn_id_param)
+        self._touch_turn_activity(run_id)
+
+        if method == "turn/started":
+            tid = (params.get("turn") or {}).get("id") or turn_id
+            with self._lock:
+                ts = self._active_turns.get(run_id)
+                if ts and tid:
+                    ts.turn_id = tid
+            self.store.update_meta(
+                run_id,
+                lambda m: (
+                    m.__setitem__("active_turn_id", tid),
+                    m.__setitem__("active_focus", "Thinking…"),
+                ),
+            )
+            return
+
+        if method == "thread/tokenUsage/updated":
+            tu = params.get("tokenUsage") or {}
+            total_usage = tu.get("total") or tu.get("last") or tu
+            if isinstance(total_usage, dict):
+                usage_obj = {
+                    "input_tokens": total_usage.get("inputTokens") or total_usage.get("input_tokens") or 0,
+                    "output_tokens": total_usage.get("outputTokens") or total_usage.get("output_tokens") or 0,
+                    "cached_input_tokens": total_usage.get("cachedInputTokens") or total_usage.get("cached_input_tokens") or 0,
+                    "reasoning_tokens": total_usage.get("reasoningOutputTokens") or 0,
+                    "total_tokens": total_usage.get("totalTokens") or total_usage.get("total_tokens") or 0,
+                    "context_window": tu.get("modelContextWindow") or tu.get("contextWindow"),
+                }
+                self.store.update_meta(run_id, lambda m: m.__setitem__("token_usage", usage_obj))
+            return
+
+        if method == "turn/plan/updated":
+            raw_plan = params.get("plan") or []
+            steps = []
+            for p in raw_plan:
+                if isinstance(p, dict):
+                    steps.append(
+                        {
+                            "step": str(p.get("step") or ""),
+                            "status": str(p.get("status") or "pending"),
+                        }
+                    )
+            self.store.update_meta(run_id, lambda m: m.__setitem__("plan_steps", steps))
+            return
+
+        if method == "turn/diff/updated":
+            diff_text = str(params.get("diff") or "")
+            if diff_text.strip() and stage_id:
+                sections = split_unified_diff_by_file(diff_text)
+                if sections:
+                    self.store.save_diffs(run_id, stage_id, round_num, sections)
+            return
+
+        if method == "item/started":
+            self._handle_item_started(run_id, stage_id, round_num, turn_id, params)
+            return
+
+        if method == "item/completed":
+            self._handle_item_completed(run_id, stage_id, round_num, turn_id, params)
+            return
+
+        # --- Fine-grained streaming deltas ---
+        if method == "item/agentMessage/delta":
+            item_id = str(params.get("itemId") or "msg-live")
+            self.store.append_live_delta(
+                run_id,
+                item_id,
+                "text",
+                str(params.get("delta") or ""),
+                kind="message",
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+            )
+            self._set_focus(run_id, "Streaming response…")
+            return
+
+        if method == "item/reasoning/summaryTextDelta":
+            item_id = str(params.get("itemId") or "reason-live")
+            self.store.append_live_delta(
+                run_id,
+                item_id,
+                "summary",
+                str(params.get("delta") or ""),
+                kind="reasoning",
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                part_index=int(params.get("summaryIndex") or 0),
+            )
+            self._set_focus(run_id, "Thinking…")
+            return
+
+        if method == "item/reasoning/summaryPartAdded":
+            item_id = str(params.get("itemId") or "reason-live")
+            self.store.append_live_delta(
+                run_id,
+                item_id,
+                "summary",
+                "",
+                kind="reasoning",
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                part_index=int(params.get("summaryIndex") or 0),
+            )
+            return
+
+        if method == "item/reasoning/textDelta":
+            item_id = str(params.get("itemId") or "reason-live")
+            self.store.append_live_delta(
+                run_id,
+                item_id,
+                "content",
+                str(params.get("delta") or ""),
+                kind="reasoning",
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                part_index=int(params.get("contentIndex") or 0),
+            )
+            self._set_focus(run_id, "Thinking…")
+            return
+
+        if method == "item/commandExecution/outputDelta":
+            item_id = str(params.get("itemId") or "cmd-live")
+            self.store.append_live_delta(
+                run_id,
+                item_id,
+                "output",
+                strip_ansi(str(params.get("delta") or "")),
+                kind="command",
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+            )
+            return
+
+        if method == "item/fileChange/patchUpdated":
+            item_id = str(params.get("itemId") or "fc-live")
+            raw_changes = params.get("changes") or []
+            compact_changes = []
+            for ch in raw_changes:
+                if isinstance(ch, dict):
+                    diff_txt = str(ch.get("diff") or "")
+                    add_n, rem_n = count_diff_stats(diff_txt)
+                    k_raw = ch.get("kind")
+                    k_str = k_raw.get("type", "update") if isinstance(k_raw, dict) else str(k_raw or "update")
+                    compact_changes.append(
+                        {"path": str(ch.get("path") or ""), "kind": k_str, "added": add_n, "removed": rem_n}
+                    )
+            if compact_changes:
+                first_name = _basename(compact_changes[0]["path"])
+                self.store.update_live_item(
+                    run_id,
+                    item_id,
+                    summary=f"Editing {first_name}",
+                    payload_updates={"changes": compact_changes},
+                )
+                self._set_focus(run_id, f"Editing {first_name}…")
+            return
+
+        if method == "item/plan/delta":
+            item_id = str(params.get("itemId") or "plan-live")
+            self.store.append_live_delta(
+                run_id,
+                item_id,
+                "text",
+                str(params.get("delta") or ""),
+                kind="plan",
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+            )
+            self._set_focus(run_id, "Planning next steps…")
+            return
+
+        if method == "error":
+            err_obj = params.get("error") or {}
+            msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj)
+            details = str(err_obj.get("additionalDetails") or "") if isinstance(err_obj, dict) else ""
+            will_retry = bool(params.get("willRetry"))
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "error",
+                f"{'Retrying after error' if will_retry else 'Error'}: {msg[:140]}",
+                {"message": msg, "details": details, "will_retry": will_retry},
+                turn_id=turn_id,
+                status="warning" if will_retry else "failed",
+            )
+            return
+
+        if method == "turn/completed":
+            self._handle_turn_completed(run_id, stage_id, round_num, turn_id, params)
+            return
+
+    def _handle_item_started(
+        self,
+        run_id: str,
+        stage_id: Optional[str],
+        round_num: int,
+        turn_id: Optional[str],
+        params: dict[str, Any],
+    ) -> None:
+        item = params.get("item") or {}
+        if not isinstance(item, dict):
+            return
+        itype = item.get("type", "")
+        item_id = str(item.get("id") or f"item-{now_ms()}")
+        started_ms = int(params.get("startedAtMs") or item.get("startedAtMs") or now_ms())
+
+        if itype == "userMessage":
+            return
+
+        if itype == "reasoning":
+            self.store.start_live_item(
+                run_id,
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                item_id=item_id,
+                kind="reasoning",
+                summary="Thinking…",
+                payload={"summary": list(item.get("summary") or []), "content": list(item.get("content") or [])},
+                started_at_ms=started_ms,
+            )
+            self._set_focus(run_id, "Thinking…")
+            return
+
+        if itype == "agentMessage":
+            self.store.start_live_item(
+                run_id,
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                item_id=item_id,
+                kind="message",
+                summary="Writing response…",
+                payload={"text": str(item.get("text") or ""), "phase": item.get("phase")},
+                started_at_ms=started_ms,
+            )
+            self._set_focus(run_id, "Writing response…")
+            return
+
+        if itype == "commandExecution":
+            cmd = str(item.get("command") or "")
+            actions = item.get("commandActions") or []
+            verb_kind, summary, focus = _describe_command_item(cmd, actions)
+            self.store.start_live_item(
+                run_id,
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                item_id=item_id,
+                kind="command",
+                summary=summary,
+                payload={
+                    "command": cmd,
+                    "cwd": str(item.get("cwd") or ""),
+                    "actions": actions,
+                    "verb_kind": verb_kind,
+                    "output": strip_ansi(str(item.get("aggregatedOutput") or "")),
+                    "exit_code": item.get("exitCode"),
+                },
+                started_at_ms=started_ms,
+            )
+            self._set_focus(run_id, focus)
+            return
+
+        if itype == "fileChange":
+            raw_changes = item.get("changes") or []
+            compact = []
+            for ch in raw_changes:
+                if isinstance(ch, dict):
+                    add_n, rem_n = count_diff_stats(str(ch.get("diff") or ""))
+                    kr = ch.get("kind")
+                    ks = kr.get("type", "update") if isinstance(kr, dict) else str(kr or "update")
+                    compact.append({"path": str(ch.get("path") or ""), "kind": ks, "added": add_n, "removed": rem_n})
+            first_name = _basename(compact[0]["path"]) if compact else "files"
+            self.store.start_live_item(
+                run_id,
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                item_id=item_id,
+                kind="file_change",
+                summary=f"Editing {first_name}",
+                payload={"changes": compact},
+                started_at_ms=started_ms,
+            )
+            self._set_focus(run_id, f"Editing {first_name}…")
+            return
+
+        if itype == "mcpToolCall":
+            srv = str(item.get("server") or "mcp")
+            tool = str(item.get("tool") or "tool")
+            self.store.start_live_item(
+                run_id,
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                item_id=item_id,
+                kind="mcp_tool",
+                summary=f"Called {srv}.{tool}",
+                payload={"server": srv, "tool": tool, "arguments": item.get("arguments")},
+                started_at_ms=started_ms,
+            )
+            self._set_focus(run_id, f"Calling {tool}…")
+            return
+
+        if itype == "webSearch":
+            q = str(item.get("query") or "web")
+            self.store.start_live_item(
+                run_id,
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                item_id=item_id,
+                kind="web_search",
+                summary=f"Searched web: {q[:60]}",
+                payload={"query": q},
+                started_at_ms=started_ms,
+            )
+            self._set_focus(run_id, "Searching the web…")
+            return
+
+        if itype == "plan":
+            self.store.start_live_item(
+                run_id,
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                item_id=item_id,
+                kind="plan",
+                summary="Planning",
+                payload={"text": str(item.get("text") or "")},
+                started_at_ms=started_ms,
+            )
+            self._set_focus(run_id, "Planning…")
+            return
+
+        if itype == "contextCompaction":
+            self.store.start_live_item(
+                run_id,
+                stage_id=stage_id,
+                round_num=round_num,
+                turn_id=turn_id,
+                item_id=item_id,
+                kind="compaction",
+                summary="Compacting context…",
+                payload={},
+                started_at_ms=started_ms,
+            )
+            self._set_focus(run_id, "Compacting context…")
+
+    def _handle_item_completed(
+        self,
+        run_id: str,
+        stage_id: Optional[str],
+        round_num: int,
+        turn_id: Optional[str],
+        params: dict[str, Any],
+    ) -> None:
+        item = params.get("item") or {}
+        if not isinstance(item, dict):
+            return
+        itype = item.get("type", "")
+        item_id = str(item.get("id") or f"item-{now_ms()}")
+        completed_ms = int(params.get("completedAtMs") or item.get("completedAtMs") or now_ms())
+        live_prev = self.store.finish_live_item(run_id, item_id)
+        started_ms = int(
+            item.get("startedAtMs")
+            or (live_prev.get("started_at_ms") if live_prev else completed_ms)
+        )
+        duration_ms = max(0, completed_ms - started_ms)
+
+        if itype == "userMessage":
+            return
+
+        if itype == "reasoning":
+            summary_list = list(item.get("summary") or [])
+            content_list = list(item.get("content") or [])
+            if not summary_list and live_prev:
+                summary_list = list((live_prev.get("payload") or {}).get("summary") or [])
+            if not content_list and live_prev:
+                content_list = list((live_prev.get("payload") or {}).get("content") or [])
+            secs = max(0.1, duration_ms / 1000.0)
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "reasoning",
+                f"Thought for {secs:.1f}s",
+                {"summary": summary_list, "content": content_list, "duration_ms": duration_ms},
+                turn_id=turn_id,
+                item_id=item_id,
+                status="completed",
+                ts_ms=completed_ms,
+            )
+            return
+
+        if itype == "agentMessage":
+            text = str(item.get("text") or "")
+            if not text and live_prev:
+                text = str((live_prev.get("payload") or {}).get("text") or "")
+            preview = " ".join(text.split())[:100]
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "message",
+                preview or "Agent response",
+                {
+                    "text": text,
+                    "phase": item.get("phase"),
+                    "duration_ms": duration_ms,
+                    "content_tokens": params.get("contentTokenCount"),
+                },
+                turn_id=turn_id,
+                item_id=item_id,
+                status="completed",
+                ts_ms=completed_ms,
+            )
+            return
+
+        if itype == "commandExecution":
+            cmd = str(item.get("command") or (live_prev.get("payload", {}).get("command") if live_prev else "") or "")
+            actions = item.get("commandActions") or (live_prev.get("payload", {}).get("actions") if live_prev else []) or []
+            verb_kind, summary, _ = _describe_command_item(cmd, actions)
+            raw_out = item.get("aggregatedOutput")
+            if raw_out is None and live_prev:
+                raw_out = (live_prev.get("payload") or {}).get("output") or ""
+            clean_out = strip_ansi(str(raw_out or ""))
+            exit_code = item.get("exitCode")
+            cmd_dur = item.get("durationMs") if item.get("durationMs") is not None else duration_ms
+            cmd_status = str(item.get("status") or ("completed" if exit_code in (None, 0) else "failed"))
+            if exit_code not in (None, 0) and cmd_status == "completed":
+                cmd_status = "failed"
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "command",
+                summary,
+                {
+                    "command": cmd,
+                    "cwd": str(item.get("cwd") or ""),
+                    "actions": actions,
+                    "verb_kind": verb_kind,
+                    "output": clean_out,
+                    "exit_code": exit_code,
+                    "duration_ms": cmd_dur,
+                    "status": cmd_status,
+                },
+                turn_id=turn_id,
+                item_id=item_id,
+                status=cmd_status,
+                ts_ms=completed_ms,
+            )
+            return
+
+        if itype == "fileChange":
+            raw_changes = item.get("changes") or []
+            saved_changes = (
+                self.store.save_diffs(run_id, stage_id or "stage-1", round_num, raw_changes)
+                if raw_changes
+                else []
+            )
+            if len(saved_changes) == 1:
+                ch0 = saved_changes[0]
+                verb = {"add": "Created", "delete": "Deleted"}.get(ch0["kind"], "Edited")
+                summary = f"{verb} {_basename(ch0['path'])}"
+            elif saved_changes:
+                summary = f"Edited {len(saved_changes)} files"
+            else:
+                summary = "Applied file changes"
+            fc_status = str(item.get("status") or "completed")
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "file_change",
+                summary,
+                {"changes": saved_changes, "status": fc_status},
+                turn_id=turn_id,
+                item_id=item_id,
+                status=fc_status,
+                ts_ms=completed_ms,
+            )
+            return
+
+        if itype == "mcpToolCall":
+            srv = str(item.get("server") or "mcp")
+            tool = str(item.get("tool") or "tool")
+            st = str(item.get("status") or "completed")
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "mcp_tool",
+                f"Called {srv}.{tool}",
+                {
+                    "server": srv,
+                    "tool": tool,
+                    "arguments": item.get("arguments"),
+                    "result": item.get("result"),
+                    "error": item.get("error"),
+                    "duration_ms": item.get("durationMs") or duration_ms,
+                },
+                turn_id=turn_id,
+                item_id=item_id,
+                status=st,
+                ts_ms=completed_ms,
+            )
+            return
+
+        if itype == "webSearch":
+            q = str(item.get("query") or "web")
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "web_search",
+                f"Searched web: {q[:70]}",
+                {"query": q, "action": item.get("action")},
+                turn_id=turn_id,
+                item_id=item_id,
+                status="completed",
+                ts_ms=completed_ms,
+            )
+            return
+
+        if itype == "plan":
+            text = str(item.get("text") or "")
+            if not text and live_prev:
+                text = str((live_prev.get("payload") or {}).get("text") or "")
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "plan",
+                "Updated implementation plan",
+                {"text": text},
+                turn_id=turn_id,
+                item_id=item_id,
+                status="completed",
+                ts_ms=completed_ms,
+            )
+            return
+
+        if itype == "contextCompaction":
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "compaction",
+                "Compacted conversation context",
+                {"duration_ms": duration_ms},
+                turn_id=turn_id,
+                item_id=item_id,
+                status="completed",
+                ts_ms=completed_ms,
+            )
+
+    def _handle_turn_completed(
+        self,
+        run_id: str,
+        stage_id: Optional[str],
+        round_num: int,
+        turn_id: Optional[str],
+        params: dict[str, Any],
+    ) -> None:
+        turn_obj = params.get("turn") or {}
+        turn_status = str(turn_obj.get("status") or "completed")
+        turn_err = turn_obj.get("error")
+        duration_ms = turn_obj.get("durationMs")
+
+        self.store.clear_live_items(run_id)
+
+        if turn_err and isinstance(turn_err, dict) and turn_err.get("message"):
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "error",
+                f"Turn error: {str(turn_err['message'])[:140]}",
+                {"message": turn_err.get("message"), "details": turn_err.get("additionalDetails")},
+                turn_id=turn_id,
+                status="failed",
+            )
+
+        meta = self.store.load_meta(run_id) or {}
+        if duration_ms is None and meta.get("turn_started_at_ms"):
+            duration_ms = max(0, now_ms() - int(meta["turn_started_at_ms"]))
+
+        effective_stage = stage_id or meta.get("active_stage_id") or "stage-1"
+        effective_round = round_num or int(meta.get("active_round") or 1)
+
+        receipt = self.store.build_verification_receipt(
+            run_id,
+            effective_stage,
+            effective_round,
+            meta.get("cwd", ""),
+            turn_status=turn_status,
+            duration_ms=duration_ms,
+            token_usage=meta.get("token_usage"),
+        )
+
+        self.store.append_event(
+            run_id,
+            effective_stage,
+            effective_round,
+            "receipt",
+            (
+                f"Verification Receipt · {len(receipt['files_touched'])} files, "
+                f"{receipt['commands_total']} cmds ({len(receipt['failed_commands'])} failed), "
+                f"{len(receipt['suspicious_clues'])} clues"
+            ),
+            receipt,
+            turn_id=turn_id,
+            status="completed" if turn_status == "completed" else turn_status,
+        )
+
+        def _finalize_meta(m: dict[str, Any]) -> None:
+            m["active_turn_id"] = None
+            m["turn_started_at_ms"] = None
+            is_review_mode = (m.get("mode") == "review_preset") or len(m.get("stages") or []) > 1
+            if is_review_mode:
+                for st in m["stages"]:
+                    if st["stage_id"] == effective_stage:
+                        if st.get("status") not in ("passed", "user_approved"):
+                            st["status"] = "awaiting_review"
+                        break
+                if m.get("status") != "completed":
+                    m["status"] = "awaiting_review" if turn_status != "failed" else "failed"
+                m["active_focus"] = (
+                    f"Awaiting Gemini review · {effective_stage} R{effective_round}"
+                    if turn_status == "completed"
+                    else f"Turn {turn_status} · {effective_stage} R{effective_round}"
+                )
+            else:
+                final_st = "completed" if turn_status == "completed" else ("interrupted" if turn_status == "interrupted" else "failed")
+                for st in m["stages"]:
+                    if st["stage_id"] == effective_stage:
+                        st["status"] = final_st
+                        break
+                m["status"] = final_st
+                m["active_focus"] = (
+                    "Completed"
+                    if final_st == "completed"
+                    else ("Interrupted" if final_st == "interrupted" else f"Turn {turn_status}")
+                )
+
+        self.store.update_meta(run_id, _finalize_meta)
+
+        with self._lock:
+            self._last_receipts[run_id] = receipt
+            ts = self._active_turns.get(run_id)
+
+        if ts is not None:
+            with ts.cond:
+                ts.done = True
+                ts.turn_status = turn_status
+                ts.receipt = receipt
+                ts.cond.notify_all()
+
+    # ------------------------------------------------------------------
+    # Internal Helpers
+    # ------------------------------------------------------------------
+
+    def _lookup_run_for_thread(self, thread_id: Optional[str]) -> Optional[str]:
+        if not thread_id:
+            return None
+        with self._lock:
+            return self._thread_to_run.get(thread_id)
+
+    def _turn_context(self, run_id: str, turn_id_param: Optional[str]) -> tuple[Optional[str], int, Optional[str]]:
+        with self._lock:
+            ts = self._active_turns.get(run_id)
+            if ts is not None:
+                return ts.stage_id, ts.round_num, turn_id_param or ts.turn_id
+        meta = self.store.load_meta(run_id) or {}
+        return meta.get("active_stage_id"), int(meta.get("active_round") or 1), turn_id_param or meta.get("active_turn_id")
+
+    def _touch_turn_activity(self, run_id: str) -> None:
+        with self._lock:
+            ts = self._active_turns.get(run_id)
+            if ts is not None:
+                ts.last_activity_ms = now_ms()
+
+    def _set_focus(self, run_id: str, focus: str) -> None:
+        try:
+            current = self.store.load_meta(run_id)
+            if current is not None and current.get("active_focus") == focus:
+                return
+            self.store.update_meta(run_id, lambda m: m.__setitem__("active_focus", focus))
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        self.client.close()

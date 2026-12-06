@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+ui/node_modules/
+data/
+.DS_Store
+Thumbs.db
+implementation_plan.md

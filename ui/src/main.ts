@@ -1,0 +1,2808 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+import { z } from "zod";
+import { fileTypeIcon, icons } from "./icons";
+import {
+  escapeHtml,
+  highlightShellCommand,
+  patchStreamingMarkdown,
+  renderUnifiedDiff,
+} from "./markdown";
+import { StreamRevealEngine } from "./stream_engine";
+import type {
+  AppStatePayload,
+  CodexDefaults,
+  CodexRegisteredModel,
+  LiveItem,
+  PlanStep,
+  RunMeta,
+  RunSummary,
+  TraceEvent,
+} from "./types";
+
+// ---------------------------------------------------------------------------
+// Formatting Helpers (Native Antigravity Concise Units: 5s, 1m, just now)
+// ---------------------------------------------------------------------------
+
+function formatWorkedDuration(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.round(sec / 60);
+  return `${m}m`;
+}
+
+function formatShortDuration(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)}s`;
+  return `${Math.round(sec / 60)}m`;
+}
+
+function formatRelativeTime(tsMs?: number | null, serverOffsetMs = 0): string {
+  if (!tsMs) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() + serverOffsetMs - tsMs) / 1000));
+  if (diffSec < 45) return "just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  return `${Math.floor(hrs / 24)}d ago`;
+}
+
+function formatTokens(n?: number | null): string {
+  if (!n || n <= 0) return "";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return `${n}`;
+}
+
+function basename(pathStr: string): string {
+  if (!pathStr) return "";
+  const norm = pathStr.replace(/\\/g, "/").replace(/\/+$/, "");
+  return norm.split("/").pop() || norm;
+}
+
+function toFileUri(cwd: string, filePath: string): string {
+  const isAbs = /^[A-Za-z]:[\\/]/.test(filePath) || filePath.startsWith("/");
+  const full = isAbs ? filePath : `${cwd.replace(/[\\/]+$/, "")}/${filePath.replace(/^[\\/]+/, "")}`;
+  const norm = full.replace(/\\/g, "/");
+  if (/^[A-Za-z]:\//.test(norm)) {
+    return `file:///${encodeURI(norm)}`;
+  }
+  return `file://${encodeURI(norm.startsWith("/") ? norm : `/${norm}`)}`;
+}
+
+function splitVerbTarget(summary: string): { verb: string; target: string } {
+  const s = (summary || "").trim();
+  const spaceIdx = s.indexOf(" ");
+  if (spaceIdx <= 0) return { verb: s, target: "" };
+  return { verb: s.slice(0, spaceIdx), target: s.slice(spaceIdx + 1).trim() };
+}
+
+/** Extract clean inner command from Codex payload (stripping pwsh/powershell/cmd/bash wrappers) */
+function extractCleanCommand(payload: Record<string, any>): string {
+  const actions = Array.isArray(payload?.actions) ? payload.actions : [];
+  for (const act of actions) {
+    if (act && typeof act.command === "string" && act.command.trim()) {
+      return act.command.trim();
+    }
+  }
+  let raw = String(payload?.command || "").trim();
+  // Strip `"C:\...\pwsh.exe" -Command ...` or `powershell -NoProfile -Command ...`
+  const shellMatch = raw.match(
+    /^(?:"[^"]*(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?"|(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*(?:-Command|-c|-lc|\/c)\s+([\s\S]+)$/i
+  );
+  if (shellMatch) {
+    raw = shellMatch[1].trim();
+    if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+      raw = raw.slice(1, -1);
+    }
+  }
+  return raw;
+}
+
+/** Classify & format a Codex command event into native Antigravity 2.0 phrasing */
+function formatNativeCommandDisplay(st: UnifiedStep): {
+  kind: "read" | "list" | "search" | "shell";
+  verb: string;
+  target: string;
+  fileBadgePath: string;
+  cleanCmd: string;
+} {
+  const p = st.payload || {};
+  const cleanCmd = extractCleanCommand(p);
+  const baseVk = String(p.verb_kind || "shell");
+
+  // 1. Detect explicit Get-Content / cat / head file read with optional line limit
+  const gcMatch = cleanCmd.match(
+    /Get-Content\s+(?:-[A-Za-z]+\s+)*['"]?([^'";|&\s]+)['"]?(?:[^;|]*?-(?:TotalCount|Head)\s+(\d+))?/i
+  );
+  if (gcMatch) {
+    const fp = gcMatch[1].replace(/\\/g, "/");
+    const count = gcMatch[2];
+    const displayName = basename(fp) || fp;
+    return {
+      kind: "read",
+      verb: "Analyzed",
+      target: count ? `${displayName} #L1-${count}` : displayName,
+      fileBadgePath: fp,
+      cleanCmd,
+    };
+  }
+
+  // 2. Detect POSIX cat / head / sed file read
+  const catMatch = cleanCmd.match(/^(?:cat|head(?:\s+-n\s+(\d+))?)\s+['"]?([^'";|&\s]+)['"]?/i);
+  if (catMatch) {
+    const count = catMatch[1];
+    const fp = catMatch[2].replace(/\\/g, "/");
+    const displayName = basename(fp) || fp;
+    return {
+      kind: "read",
+      verb: "Analyzed",
+      target: count ? `${displayName} #L1-${count}` : displayName,
+      fileBadgePath: fp,
+      cleanCmd,
+    };
+  }
+
+  // 3. Detect pure directory listing (Get-ChildItem / ls / dir)
+  const gciMatch = cleanCmd.match(/^(?:Get-ChildItem|gci|ls|dir)\s+(?:-[A-Za-z]+\s+)*['"]?([^'";|&\s]+)['"]?/i);
+  if (gciMatch) {
+    return {
+      kind: "list",
+      verb: "Listed",
+      target: gciMatch[1].replace(/\\/g, "/"),
+      fileBadgePath: "",
+      cleanCmd,
+    };
+  }
+
+  // 4. Detect search commands (rg / Select-String / grep)
+  if (/^(?:rg|grep|Select-String)\b/i.test(cleanCmd) || baseVk === "search") {
+    const qMatch = cleanCmd.match(/(?:rg|grep|Select-String)[^"']*["']([^"']+)["']/i);
+    return {
+      kind: "search",
+      verb: "Searched",
+      target: qMatch ? `"${qMatch[1]}"` : cleanCmd.slice(0, 72),
+      fileBadgePath: "",
+      cleanCmd,
+    };
+  }
+
+  // 5. Respect backend-classified read/list if present
+  if (baseVk === "read") {
+    const { target } = splitVerbTarget(st.summary || "");
+    const t = target || cleanCmd;
+    return { kind: "read", verb: "Analyzed", target: basename(t) || t, fileBadgePath: t, cleanCmd };
+  }
+  if (baseVk === "list") {
+    const { target } = splitVerbTarget(st.summary || "");
+    return { kind: "list", verb: "Listed", target: target || cleanCmd, fileBadgePath: "", cleanCmd };
+  }
+
+  // 6. General shell command — show clean unwrapped command (never C:\Users\...\pwsh.exe)
+  const compact = cleanCmd.replace(/\s+/g, " ").trim();
+  const shortCmd = compact.length > 76 ? `${compact.slice(0, 75)}…` : compact;
+  return {
+    kind: "shell",
+    verb: st.isLive ? "Running" : "Ran",
+    target: shortCmd || splitVerbTarget(st.summary || "").target,
+    fileBadgePath: "",
+    cleanCmd,
+  };
+}
+
+function formatShortModelLabel(model?: string | null, registered: CodexRegisteredModel[] = []): string {
+  const m = (model || "").trim();
+  if (!m) {
+    const first = registered[0];
+    return first ? first.display_name : "Codex";
+  }
+  const found = registered.find((x) => x.id === m || x.display_name === m);
+  if (found) return found.display_name;
+  // Strip proxy namespace prefix like "provider/gpt-5.4-codex" -> "gpt-5.4-codex"
+  const parts = m.split("/");
+  const core = parts[parts.length - 1] || m;
+  return core.length > 24 ? `${core.slice(0, 23)}…` : core;
+}
+
+function formatEffortLabel(effort?: string | null): string {
+  const e = (effort || "").trim().toLowerCase();
+  if (!e) return "";
+  if (e === "xhigh") return "Extra High";
+  if (e === "none") return "None";
+  if (e === "minimal") return "Minimal";
+  if (e === "low") return "Low";
+  if (e === "medium") return "Medium";
+  if (e === "high") return "High";
+  if (e === "max") return "Max";
+  if (e === "ultra") return "Ultra";
+  return e.charAt(0).toUpperCase() + e.slice(1);
+}
+
+type PermModeKey = "read-only" | "workspace" | "auto" | "full";
+
+interface PermModeDef {
+  key: PermModeKey;
+  label: string;
+  desc: string;
+  sandbox: string;
+  approvalPolicy: string;
+  icon: (size?: number) => string;
+}
+
+const PERM_MODES: PermModeDef[] = [
+  {
+    key: "read-only",
+    label: "Read-only",
+    desc: "Only read files and list directories.",
+    sandbox: "read-only",
+    approvalPolicy: "on-request",
+    icon: (sz = 17) => icons.visibility(sz),
+  },
+  {
+    key: "workspace",
+    label: "Workspace",
+    desc: "Ask before sensitive operations.",
+    sandbox: "workspace-write",
+    approvalPolicy: "on-request",
+    icon: (sz = 17) => icons.lock(sz),
+  },
+  {
+    key: "auto",
+    label: "Auto",
+    desc: "Automatically decide if commands run.",
+    sandbox: "workspace-write",
+    approvalPolicy: "never",
+    icon: (sz = 17) => icons.shield(sz),
+  },
+  {
+    key: "full",
+    label: "Full Access",
+    desc: "Run all commands without restrictions.",
+    sandbox: "danger-full-access",
+    approvalPolicy: "never",
+    icon: (sz = 17) => icons.permissions(sz),
+  },
+];
+
+function resolvePermMode(sandbox?: string | null, approvalPolicy?: string | null): PermModeDef {
+  const sb = (sandbox || "workspace-write").trim().toLowerCase();
+  const ap = (approvalPolicy || "never").trim().toLowerCase();
+  if (sb === "read-only") return PERM_MODES[0];
+  if (sb === "danger-full-access") return PERM_MODES[3];
+  if (ap === "on-request" || ap === "ask" || ap === "untrusted") return PERM_MODES[1];
+  return PERM_MODES[2];
+}
+
+function extractStructured(result: any): any {
+  if (!result || typeof result !== "object") return null;
+  if (result.structuredContent && typeof result.structuredContent === "object") {
+    return result.structuredContent;
+  }
+  return null;
+}
+
+const TOOL_KINDS = new Set(["command", "file_change", "web_search", "mcp_tool", "plan", "compaction", "approval"]);
+
+/**
+ * Native Antigravity shimmer-text structure (animate-shimmer-text >
+ * shimmer-text-mask > shimmer-text-track > shimmer-text-content).
+ * The mask window slides over a 400%-wide layer while the track offsets it back.
+ */
+function shimmerText(innerHtml: string): string {
+  return `<span class="ag-shimmer"><span class="ag-shimmer-mask"><span class="ag-shimmer-track"><span class="ag-shimmer-content">${innerHtml}</span></span></span></span>`;
+}
+
+/** Label span that shimmers exactly like the native in-progress rows. */
+function shimmerLabel(label: string, active: boolean, cls = "ag-disc-label"): string {
+  const text = escapeHtml(label);
+  if (!active) return `<span class="${cls}">${text}</span>`;
+  return `<span class="${cls} ag-shimmer"><span class="ag-shimmer-mask"><span class="ag-shimmer-track"><span class="ag-shimmer-content">${text}</span></span></span></span>`;
+}
+
+// ---------------------------------------------------------------------------
+// Native Antigravity Turn Segmentation Model
+// (User Bubble -> Collapsible "Worked for Xs ∨" Group -> Final Assistant Prose)
+// ---------------------------------------------------------------------------
+
+interface UnifiedStep {
+  key: string;
+  isLive: boolean;
+  kind: string;
+  stageId: string;
+  round: number;
+  summary: string;
+  status: string;
+  payload: Record<string, any>;
+  tsMs?: number;
+  eventId?: string;
+  itemId?: string;
+  startedAtMs?: number;
+}
+
+type WorkSubBlock =
+  | { type: "activity_group"; key: string; steps: UnifiedStep[]; hasLive: boolean; hasError: boolean }
+  | { type: "thought"; key: string; step: UnifiedStep }
+  | { type: "commentary"; key: string; step: UnifiedStep };
+
+interface TurnSegment {
+  key: string;
+  prompt?: UnifiedStep;
+  workBlocks: WorkSubBlock[];
+  workHasLive: boolean;
+  workHasError: boolean;
+  workDurationMs: number;
+  workStartedMs?: number;
+  finalMessages: UnifiedStep[];
+  receipt?: UnifiedStep;
+  reviews: UnifiedStep[];
+  banners: UnifiedStep[];
+}
+
+function buildNativeTurns(
+  events: TraceEvent[],
+  liveItems: LiveItem[],
+  stageFilter: string | null,
+  roundFilter: number | null = null
+): TurnSegment[] {
+  const allSteps: UnifiedStep[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const ev of events) {
+    if (stageFilter && ev.stage_id && ev.stage_id !== stageFilter) continue;
+    if (roundFilter && ev.round && ev.round !== roundFilter) continue;
+    const key = ev.item_id ? `item:${ev.item_id}` : `ev:${ev.event_id}`;
+    seenKeys.add(key);
+    allSteps.push({
+      key,
+      isLive: false,
+      kind: ev.kind,
+      stageId: ev.stage_id || "",
+      round: ev.round || 0,
+      summary: ev.summary || "",
+      status: ev.status || "completed",
+      payload: ev.payload || {},
+      tsMs: ev.ts_ms,
+      eventId: ev.event_id,
+      itemId: ev.item_id || undefined,
+    });
+  }
+
+  for (const li of liveItems) {
+    if (stageFilter && li.stage_id && li.stage_id !== stageFilter) continue;
+    if (roundFilter && li.round && li.round !== roundFilter) continue;
+    const key = `item:${li.item_id}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    allSteps.push({
+      key,
+      isLive: true,
+      kind: li.kind,
+      stageId: li.stage_id || "",
+      round: li.round || 0,
+      summary: li.summary || "",
+      status: "in_progress",
+      payload: li.payload || {},
+      tsMs: li.updated_at_ms,
+      itemId: li.item_id,
+      startedAtMs: li.started_at_ms,
+    });
+  }
+
+  // Partition into turns separated by stage_prompt or steer
+  const rawTurns: Array<{ prompt?: UnifiedStep; body: UnifiedStep[] }> = [];
+  let cur: { prompt?: UnifiedStep; body: UnifiedStep[] } | null = null;
+  for (const s of allSteps) {
+    if (s.kind === "stage_prompt" || s.kind === "steer") {
+      cur = { prompt: s, body: [] };
+      rawTurns.push(cur);
+    } else {
+      if (!cur) {
+        cur = { body: [] };
+        rawTurns.push(cur);
+      }
+      cur.body.push(s);
+    }
+  }
+
+  return rawTurns.map((rt, tIdx) => {
+    const segKey = rt.prompt ? `turn:${rt.prompt.key}` : `turn:implicit-${tIdx}`;
+    const reviews: UnifiedStep[] = [];
+    const banners: UnifiedStep[] = [];
+    let receipt: UnifiedStep | undefined;
+
+    // Separate out terminal reviews/receipts/banners from chronological work+message stream
+    const core: UnifiedStep[] = [];
+    for (const s of rt.body) {
+      if (s.kind === "review" || s.kind === "user_approve") continue;
+      else if (s.kind === "receipt") receipt = s;
+      else if (s.kind === "error" || s.kind === "interrupt") banners.push(s);
+      else core.push(s);
+    }
+
+    // Identify trailing final assistant message(s) (those after the last non-message work item)
+    let lastWorkIdx = -1;
+    for (let i = 0; i < core.length; i++) {
+      if (core[i].kind !== "message") lastWorkIdx = i;
+    }
+
+    const workRaw = lastWorkIdx >= 0 ? core.slice(0, lastWorkIdx + 1) : [];
+    const finalMessages = lastWorkIdx >= 0 ? core.slice(lastWorkIdx + 1) : core;
+
+    // Group consecutive tool items inside workRaw into Antigravity sub-groups ("Explored files, ran commands")
+    const workBlocks: WorkSubBlock[] = [];
+    let i = 0;
+    while (i < workRaw.length) {
+      const s = workRaw[i];
+      if (TOOL_KINDS.has(s.kind)) {
+        const grp: UnifiedStep[] = [];
+        while (i < workRaw.length && TOOL_KINDS.has(workRaw[i].kind)) {
+          grp.push(workRaw[i]);
+          i++;
+        }
+        const hasLive = grp.some((x) => x.isLive);
+        const hasError = grp.some((x) => {
+          if (x.status === "failed") return true;
+          const ec = x.payload?.exit_code;
+          return ec !== null && ec !== undefined && ec !== 0;
+        });
+        workBlocks.push({ type: "activity_group", key: `grp:${grp[0].key}`, steps: grp, hasLive, hasError });
+      } else if (s.kind === "reasoning") {
+        workBlocks.push({ type: "thought", key: s.key, step: s });
+        i++;
+      } else {
+        workBlocks.push({ type: "commentary", key: s.key, step: s });
+        i++;
+      }
+    }
+
+    const workHasLive = workRaw.some((x) => x.isLive);
+    const workHasError = workBlocks.some((b) => b.type === "activity_group" && b.hasError);
+
+    let workDurationMs = Number(receipt?.payload?.duration_ms || 0);
+    if (!workDurationMs && workRaw.length > 0) {
+      const sumDur = workRaw.reduce((acc, x) => acc + Number(x.payload?.duration_ms || 0), 0);
+      if (sumDur > 0) {
+        workDurationMs = sumDur;
+      } else if (rt.prompt?.tsMs && workRaw[workRaw.length - 1]?.tsMs) {
+        workDurationMs = Math.max(0, (workRaw[workRaw.length - 1].tsMs || 0) - rt.prompt.tsMs);
+      }
+    }
+
+    const workStartedMs =
+      workRaw.find((x) => x.startedAtMs)?.startedAtMs || rt.prompt?.tsMs;
+
+    return {
+      key: segKey,
+      prompt: rt.prompt,
+      workBlocks,
+      workHasLive,
+      workHasError,
+      workDurationMs,
+      workStartedMs,
+      finalMessages,
+      receipt,
+      reviews,
+      banners,
+    };
+  });
+}
+
+/** Exact native Antigravity summary phrasing with singular/plural: "Explored file, ran command" */
+function summarizeNativeGroup(steps: UnifiedStep[], hasLive: boolean): string {
+  if (hasLive) {
+    const active = [...steps].reverse().find((s) => s.isLive) || steps[steps.length - 1];
+    if (active.kind === "command") {
+      const disp = formatNativeCommandDisplay(active);
+      return disp.target ? `${disp.verb} ${disp.target}` : disp.verb;
+    }
+    return active.summary || "Working…";
+  }
+  let exploredCount = 0;
+  let ranCount = 0;
+  let editedCount = 0;
+  let searchedWeb = 0;
+  let calledTools = 0;
+  for (const s of steps) {
+    if (s.kind === "command") {
+      const disp = formatNativeCommandDisplay(s);
+      if (disp.kind === "read" || disp.kind === "list" || disp.kind === "search") exploredCount++;
+      else ranCount++;
+    } else if (s.kind === "file_change") {
+      editedCount++;
+    } else if (s.kind === "web_search") {
+      searchedWeb++;
+    } else {
+      calledTools++;
+    }
+  }
+  const parts: string[] = [];
+  if (exploredCount > 0) parts.push(exploredCount === 1 ? "explored file" : "explored files");
+  if (ranCount > 0) parts.push(ranCount === 1 ? "ran command" : "ran commands");
+  if (editedCount > 0) parts.push(editedCount === 1 ? "edited file" : "edited files");
+  if (searchedWeb > 0) parts.push("searched web");
+  if (calledTools > 0 && parts.length === 0) parts.push(calledTools === 1 ? "ran tool" : "ran tools");
+  if (parts.length === 0) return `Completed ${steps.length} steps`;
+  const joined = parts.join(", ");
+  return joined.charAt(0).toUpperCase() + joined.slice(1);
+}
+
+// ---------------------------------------------------------------------------
+// Main Application Controller
+// ---------------------------------------------------------------------------
+
+class CodexForgeApp {
+  private app: App;
+  private root: HTMLElement;
+  private streamEngine = new StreamRevealEngine();
+
+  private mode: "panel" | "inline" = "panel";
+  private inlineToolName = "";
+  private inlineStageId = "";
+  private inlineRound = 0;
+  private inlinePayload: any = null;
+  private inlineExpanded = true;
+
+  private isGlobalSurface = false;
+  private canSendMessage = false;
+  private canOpenLinks = false;
+
+  private activeRunId = "";
+  private forceEmptyNewChat = false;
+  private run: RunMeta | null = null;
+  private runs: RunSummary[] = [];
+  private events: TraceEvent[] = [];
+  private eventsById = new Map<string, TraceEvent>();
+  private liveItems: LiveItem[] = [];
+  private latestSeq = 0;
+  private lastStreamSeq = 0;
+  private serverOffsetMs = 0;
+
+  // Persistent UI state
+  private infoOpen = false;
+  private sidebarOpen = false;
+  private openMenu: "none" | "plus" | "model" | "perms" | "ctx" = "none";
+  private modelSubmenuId: string | null = null;
+  private codexModels: CodexRegisteredModel[] = [];
+  private codexDefaults: CodexDefaults | null = null;
+  private selectedModel = "";
+  private selectedEffort = "";
+  private selectedSandbox = "";
+  private selectedApproval = "";
+  private refreshingModels = false;
+  private openMap = new Map<string, boolean>();
+  private userToggledKeys = new Set<string>();
+  private stepsCardOpenMap = new Map<string, boolean>();
+  private diffCache = new Map<string, string>();
+  private diffOpenMap = new Map<string, boolean>();
+  private stickyBottom = true;
+
+  private shellMounted = false;
+  private inlineShellMounted = false;
+  private explicitPanelMode = false;
+  private delegatedBound = false;
+
+  // Long-poll & clock timers
+  private pollTimer: number | null = null;
+  private pollInFlight = false;
+  private pollEpoch = 0;
+  private clockTimer: number | null = null;
+  private toastTimer: number | null = null;
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+    this.app = new App({ name: "Codex Forge", version: "0.3.0" }, {});
+    this.setupSdkHandlers();
+  }
+
+  private setupSdkHandlers(): void {
+    this.app.ontoolinput = ({ arguments: args }) => {
+      if (args && typeof args === "object") {
+        const a = args as Record<string, any>;
+        if (typeof a.stage_id === "string" && a.stage_id.trim()) {
+          this.inlineStageId = a.stage_id.trim();
+        }
+        if (typeof a.run_id === "string" && a.run_id.trim()) {
+          const rid = a.run_id.trim();
+          if (rid !== this.activeRunId) {
+            this.switchRun(rid, true);
+          } else {
+            void this.pollNow(false, 0);
+          }
+        }
+      }
+    };
+
+    this.app.ontoolresult = (result) => {
+      const sc = extractStructured(result);
+      if (!sc) return;
+
+      if (typeof sc.tool === "string") this.inlineToolName = sc.tool;
+      if (typeof sc.stage_id === "string" && sc.stage_id) this.inlineStageId = sc.stage_id;
+      if (typeof sc.round === "number" && sc.round > 0) this.inlineRound = sc.round;
+      this.inlinePayload = sc;
+
+      if (sc.view_mode === "panel") {
+        this.explicitPanelMode = true;
+        this.setMode("panel");
+      } else if (sc.view_mode === "inline") {
+        this.explicitPanelMode = false;
+        this.setMode("inline");
+      }
+
+      if (typeof sc.run_id === "string" && sc.run_id) {
+        this.forceEmptyNewChat = false;
+        if (sc.run_id !== this.activeRunId) this.resetRunBuffer(sc.run_id);
+      }
+      if (sc.run && typeof sc.run === "object") {
+        this.run = sc.run as RunMeta;
+        if (!this.activeRunId && this.run.run_id) this.activeRunId = this.run.run_id;
+      }
+      if (Array.isArray(sc.runs)) this.runs = sc.runs;
+      if (Array.isArray(sc.codex_models)) this.codexModels = sc.codex_models;
+      if (sc.codex_defaults && typeof sc.codex_defaults === "object") this.codexDefaults = sc.codex_defaults;
+      if (Array.isArray(sc.events)) this.mergeEvents(sc.events);
+      if (Array.isArray(sc.live_items)) this.liveItems = sc.live_items;
+      if (typeof sc.latest_seq === "number") this.latestSeq = Math.max(this.latestSeq, sc.latest_seq);
+      if (typeof sc.stream_seq === "number") this.lastStreamSeq = sc.stream_seq;
+      if (typeof sc.server_time_ms === "number") this.serverOffsetMs = sc.server_time_ms - Date.now();
+
+      this.render();
+      void this.pollNow(true, 0);
+    };
+
+    this.app.ontoolcancelled = () => {
+      void this.pollNow(false, 0);
+    };
+
+    this.app.onhostcontextchanged = (ctx) => {
+      this.applyHostContext(ctx);
+    };
+  }
+
+  private applyHostContext(ctx: any): void {
+    if (!ctx) return;
+    if (ctx.theme) {
+      applyDocumentTheme(ctx.theme);
+      document.documentElement.dataset.theme = ctx.theme;
+      document.documentElement.classList.toggle("dark", ctx.theme === "dark");
+    }
+    if (ctx.styles?.variables) {
+      applyHostStyleVariables(ctx.styles.variables);
+    }
+    if (ctx.containerDimensions?.maxHeight && !this.explicitPanelMode) {
+      this.setMode("inline");
+    }
+  }
+
+  private setMode(next: "panel" | "inline"): void {
+    if (this.mode === next && document.body.dataset.mode === next) return;
+    this.mode = next;
+    document.body.dataset.mode = next;
+    this.shellMounted = false;
+    this.inlineShellMounted = false;
+    this.streamEngine.clear();
+    this.root.innerHTML = "";
+  }
+
+  async start(): Promise<void> {
+    document.body.dataset.mode = this.mode;
+    try {
+      await this.app.connect();
+      const ctx = this.app.getHostContext();
+      this.applyHostContext(ctx);
+
+      const caps = this.app.getHostCapabilities() as Record<string, any> | undefined;
+      const dims = ctx?.containerDimensions as { maxHeight?: number } | undefined;
+      this.canSendMessage = Boolean(caps?.message);
+      this.canOpenLinks = Boolean(caps?.openLinks);
+      this.isGlobalSurface = !this.canSendMessage && !dims?.maxHeight;
+      if (this.isGlobalSurface && window.innerWidth >= 740) {
+        this.sidebarOpen = true;
+      }
+    } catch {
+      const dark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      document.documentElement.classList.toggle("dark", Boolean(dark));
+    }
+
+    this.render();
+    await this.pollNow(true, 0);
+    this.startClockLoop();
+  }
+
+  private resetRunBuffer(newRunId: string): void {
+    this.pollEpoch++;
+    this.activeRunId = newRunId;
+    this.events = [];
+    this.eventsById.clear();
+    this.liveItems = [];
+    this.latestSeq = 0;
+    this.lastStreamSeq = 0;
+    this.streamEngine.clear();
+    const tl = document.getElementById("ag-timeline") || document.getElementById("ag-inline-timeline");
+    if (tl) tl.innerHTML = "";
+  }
+
+  private switchRun(runId: string, triggerPoll = true): void {
+    this.forceEmptyNewChat = false;
+    this.resetRunBuffer(runId);
+    if (triggerPoll) void this.pollNow(true, 0);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Push-Grade Long-Poll Loop
+  // ---------------------------------------------------------------------------
+
+  private scheduleNextPoll(): void {
+    if (this.pollTimer !== null) window.clearTimeout(this.pollTimer);
+    const isRunning = this.run?.status === "running" || this.liveItems.length > 0;
+    const delayMs = isRunning ? 25 : 160;
+    const waitMs = isRunning ? 1000 : 1800;
+    this.pollTimer = window.setTimeout(() => {
+      void this.pollNow(false, waitMs);
+    }, delayMs);
+  }
+
+  private async pollNow(includeRuns: boolean, waitMs = 0): Promise<void> {
+    if (this.pollInFlight) {
+      if (waitMs === 0) window.setTimeout(() => void this.pollNow(includeRuns, 0), 40);
+      return;
+    }
+    this.pollInFlight = true;
+    const epoch = this.pollEpoch;
+    try {
+      if (this.forceEmptyNewChat && !includeRuns) return;
+      const needRuns = includeRuns || this.isGlobalSurface || this.sidebarOpen || this.runs.length === 0;
+      const resp = await this.app.callServerTool({
+        name: "forge_app_state",
+        arguments: {
+          run_id: this.forceEmptyNewChat ? "" : this.activeRunId,
+          since_seq: this.latestSeq,
+          since_stream_seq: this.lastStreamSeq,
+          wait_ms: this.forceEmptyNewChat ? 0 : waitMs,
+          include_runs: needRuns,
+        },
+      });
+      if (epoch !== this.pollEpoch) return;
+      const data = extractStructured(resp) as AppStatePayload | null;
+      if (data) this.applyStatePayload(data);
+    } catch {
+      // Transient disconnect ignored cleanly
+    } finally {
+      this.pollInFlight = false;
+      this.scheduleNextPoll();
+    }
+  }
+
+  private applyStatePayload(data: AppStatePayload): void {
+    if (typeof data.server_time_ms === "number") {
+      this.serverOffsetMs = data.server_time_ms - Date.now();
+    }
+    if (Array.isArray(data.runs)) this.runs = data.runs;
+    if (Array.isArray(data.codex_models)) this.codexModels = data.codex_models;
+    if (data.codex_defaults && typeof data.codex_defaults === "object") this.codexDefaults = data.codex_defaults;
+    if (this.forceEmptyNewChat) {
+      this.render();
+      return;
+    }
+    if (!data.has_run || !data.run) {
+      this.run = null;
+      this.liveItems = [];
+      this.render();
+      return;
+    }
+
+    if (this.activeRunId && data.run.run_id !== this.activeRunId) {
+      this.resetRunBuffer(data.run.run_id);
+    }
+    this.activeRunId = data.run.run_id;
+    this.run = data.run;
+    if (Array.isArray(data.events) && data.events.length > 0) this.mergeEvents(data.events);
+    if (typeof data.latest_seq === "number") this.latestSeq = Math.max(this.latestSeq, data.latest_seq);
+    if (typeof data.stream_seq === "number") this.lastStreamSeq = data.stream_seq;
+    this.liveItems = Array.isArray(data.live_items) ? data.live_items : [];
+    this.render();
+  }
+
+  private mergeEvents(incoming: TraceEvent[]): void {
+    for (const ev of incoming) {
+      if (!ev || !ev.event_id) continue;
+      if (!this.eventsById.has(ev.event_id)) {
+        this.eventsById.set(ev.event_id, ev);
+        this.events.push(ev);
+      }
+    }
+    this.events.sort((a, b) => a.seq - b.seq);
+  }
+
+  private startClockLoop(): void {
+    if (this.clockTimer !== null) return;
+    this.clockTimer = window.setInterval(() => {
+      if (!this.run || this.run.status !== "running") return;
+      const nowServer = Date.now() + this.serverOffsetMs;
+      if (this.run.turn_started_at_ms) {
+        const elapsed = formatWorkedDuration(Math.max(0, nowServer - this.run.turn_started_at_ms));
+        const el = document.getElementById("ag-live-elapsed");
+        if (el) el.textContent = elapsed;
+        const inlineEl = document.getElementById("ag-inline-elapsed");
+        if (inlineEl) inlineEl.textContent = elapsed;
+      }
+      for (const item of this.liveItems) {
+        const durEl = document.getElementById(`ag-live-dur-${item.item_id}`);
+        if (durEl && item.started_at_ms) {
+          durEl.textContent = formatShortDuration(Math.max(0, nowServer - item.started_at_ms));
+        }
+      }
+    }, 200);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Render Dispatcher
+  // ---------------------------------------------------------------------------
+
+  private render(): void {
+    if (this.mode === "inline") {
+      this.renderInlineSurface();
+      return;
+    }
+    this.ensurePanelShell();
+    this.patchSidebar();
+    this.patchHeader();
+    this.patchInfoDrawer();
+    this.patchPanelTrajectory();
+    this.patchComposer();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mode 1: 1:1 Native Inline Surface (Inside Antigravity Chat)
+  // ---------------------------------------------------------------------------
+
+  private ensureInlineShell(): void {
+    if (this.inlineShellMounted) return;
+    this.inlineShellMounted = true;
+    this.root.innerHTML = `<div class="ag-inline-surface" id="ag-inline-surface"></div>`;
+    this.bindDelegatedClicks();
+  }
+
+  private renderInlineSurface(): void {
+    this.ensureInlineShell();
+    const surface = document.getElementById("ag-inline-surface");
+    if (!surface) return;
+
+    // 1. Native Checklist Card for forge_create_run
+    if (this.inlineToolName === "forge_create_run" && this.run) {
+      const r = this.run;
+      const done = r.stages.filter((s) => s.status === "passed" || s.status === "user_approved" || s.status === "completed").length;
+      const sig = `create|${r.run_id}|${r.stages.map((s) => `${s.stage_id}:${s.status}`).join(",")}`;
+      if (surface.dataset.sig === sig) return;
+      surface.dataset.sig = sig;
+      const rows = r.stages
+        .map((st) => {
+          const isDone = st.status === "passed" || st.status === "user_approved" || st.status === "completed";
+          const ico = isDone
+            ? icons.checkCircleMono(14)
+            : st.status === "running"
+              ? icons.spinner(13)
+              : `<span class="ag-step-dot-pending"></span>`;
+          return `<div class="ag-step-check-row ${st.status === "running" ? "is-active" : ""}">${ico}<span>${escapeHtml(st.title)}</span></div>`;
+        })
+        .join("");
+      surface.innerHTML = `
+        <div class="ag-disc-head-line">
+          <span class="ag-disc-row" style="cursor:default;pointer-events:none">
+            ${icons.subagent(13)}
+            <span>${escapeHtml(r.title)}</span>
+          </span>
+          <span class="ag-steps-pill">${icons.progressRing(r.stages.length ? done / r.stages.length : 0, 13)}<span>${done}/${r.stages.length} steps</span></span>
+        </div>
+        <div class="ag-steps-card">${rows}</div>`;
+      return;
+    }
+
+    // 2. Native Antigravity Subagent Inline Stream ("Started Codex Subagent ∨")
+    let headBtn = document.getElementById("ag-inline-head-btn");
+    let bodyHost = document.getElementById("ag-inline-timeline");
+    if (!headBtn || !bodyHost) {
+      surface.innerHTML = `
+        <div class="${this.inlineExpanded ? "is-open" : ""}" id="ag-inline-acc" data-acc-container="1">
+          <button type="button" class="ag-inline-head" id="ag-inline-head-btn"></button>
+          <div class="ag-accordion-body">
+            <div class="ag-accordion-inner">
+              <div class="ag-inline-body" id="ag-inline-timeline"></div>
+            </div>
+          </div>
+        </div>`;
+      headBtn = document.getElementById("ag-inline-head-btn");
+      bodyHost = document.getElementById("ag-inline-timeline");
+      headBtn?.addEventListener("click", () => {
+        this.inlineExpanded = !this.inlineExpanded;
+        document.getElementById("ag-inline-acc")?.classList.toggle("is-open", this.inlineExpanded);
+      });
+    }
+    if (!headBtn || !bodyHost) return;
+
+    if (!this.run) {
+      if (headBtn.dataset.sig !== "connecting") {
+        headBtn.dataset.sig = "connecting";
+        headBtn.innerHTML = `${icons.spinner(13)}${shimmerText("Starting Codex Subagent…")}${icons.chevronRight(11)}`;
+      }
+      return;
+    }
+
+    const r = this.run;
+    const isRunning = r.status === "running";
+    const stageId = this.inlineStageId || r.active_stage_id || "";
+    const stageObj = r.stages.find((s) => s.stage_id === stageId) || r.stages[0];
+    const nowServer = Date.now() + this.serverOffsetMs;
+    const elapsed = r.turn_started_at_ms && isRunning ? formatWorkedDuration(nowServer - r.turn_started_at_ms) : "";
+
+    const titleText = isRunning
+      ? `${r.active_focus || "Working…"}`
+      : `Codex Subagent · ${stageObj?.title || r.title}`;
+    const headSig = `${r.run_id}|${stageId}|${r.status}|${titleText}`;
+    if (headBtn.dataset.sig !== headSig) {
+      headBtn.dataset.sig = headSig;
+      headBtn.innerHTML = `
+        ${isRunning ? icons.spinner(13) : icons.subagent(13)}
+        ${isRunning ? shimmerText(escapeHtml(titleText)) : escapeHtml(titleText)}
+        ${isRunning ? `<span class="ag-dur" id="ag-inline-elapsed">${elapsed}</span>` : ""}
+        ${icons.chevronRight(11)}`;
+    }
+
+    const turns = buildNativeTurns(
+      this.events,
+      this.liveItems,
+      stageId || null,
+      this.inlineRound > 0 ? this.inlineRound : null
+    );
+    this.patchTurnsContainer(bodyHost, turns, true);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Mode 2 & 3: Full 1:1 Native Antigravity 2.0 Panel
+  // ---------------------------------------------------------------------------
+
+  private ensurePanelShell(): void {
+    if (this.shellMounted) return;
+    this.shellMounted = true;
+
+    this.root.innerHTML = `
+      <div class="ag-shell">
+        <aside class="ag-sidebar ${this.sidebarOpen ? "" : "is-hidden"}" id="ag-sidebar">
+          <div class="ag-sidebar-head">
+            <span>Codex Forge</span>
+            <div class="ag-sidebar-head-actions">
+              <button type="button" class="ag-icon-btn" id="ag-new-chat-sidebar" title="New conversation">${icons.plus(14)}</button>
+              <button type="button" class="ag-icon-btn" id="ag-sidebar-close" title="Hide sidebar">${icons.sidebar(14)}</button>
+            </div>
+          </div>
+          <div class="ag-sidebar-list" id="ag-sidebar-list"></div>
+        </aside>
+
+        <div class="ag-main">
+          <header class="ag-header" id="ag-header"></header>
+
+          <div class="ag-drawer-wrap" id="ag-info-wrap">
+            <div class="ag-accordion-body" id="ag-info-acc">
+              <div class="ag-accordion-inner">
+                <div class="ag-info-inner" id="ag-info-inner"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="ag-trajectory-scroll" id="ag-scroll">
+            <div class="ag-trajectory" id="ag-trajectory">
+              <div id="ag-empty-host"></div>
+              <div id="ag-timeline" style="display:flex;flex-direction:column;gap:12px;"></div>
+            </div>
+          </div>
+
+          <button type="button" class="ag-jump-live" id="ag-jump-live" title="Scroll to bottom">
+            ${icons.arrowDown(15)}
+          </button>
+
+          <div class="ag-composer-wrap" id="ag-composer-wrap">
+            <div class="ag-composer">
+              <div class="ag-composer-card">
+                <textarea
+                  id="ag-composer-input"
+                  class="ag-composer-input"
+                  rows="1"
+                  placeholder="Ask Codex anything…"
+                ></textarea>
+                <div class="ag-composer-foot">
+                  <div class="ag-composer-left">
+                    <button type="button" class="ag-round-btn" id="ag-plus-btn" aria-label="Add context" aria-expanded="false">${icons.plus(16)}</button>
+                    <button type="button" class="ag-composer-pill" id="ag-target-pill" aria-label="Select model" aria-expanded="false">
+                      <span class="ag-pill-ico" id="ag-composer-model-ico">${icons.openai(14)}</span>
+                      <span id="ag-composer-model-label">Codex</span>
+                      <span class="ag-pill-sub" id="ag-composer-effort"></span>
+                      ${icons.chevronDown(14)}
+                    </button>
+                    <span class="ag-toast" id="ag-toast"></span>
+                  </div>
+                  <div class="ag-composer-right">
+                    <button type="button" class="ag-composer-pill ag-composer-pill-muted" id="ag-sandbox-label" aria-label="Agent permissions" aria-expanded="false">
+                      <span class="ag-pill-ico" id="ag-sandbox-ico">${icons.shield(14)}</span><span id="ag-sandbox-text">Auto</span>${icons.chevronDown(14)}
+                    </button>
+                    <button type="button" class="ag-ctx-ring" id="ag-ctx-ring" aria-label="Context window"></button>
+                    <button type="button" class="ag-stop-btn" id="ag-stop-btn" style="display:none" title="Interrupt Codex">
+                      ${icons.stop(10)}
+                    </button>
+                    <button type="button" class="ag-send-btn" id="ag-send-btn" title="Send" disabled>
+                      ${icons.sendRight(16)}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="ag-popover-host" id="ag-popover-host"></div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+
+    this.bindShellEvents();
+  }
+
+  private bindShellEvents(): void {
+    const scrollEl = document.getElementById("ag-scroll");
+    const jumpBtn = document.getElementById("ag-jump-live");
+
+    scrollEl?.addEventListener("scroll", () => {
+      if (!scrollEl) return;
+      const distBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+      this.stickyBottom = distBottom <= 56;
+      if (jumpBtn) {
+        jumpBtn.classList.toggle("is-visible", distBottom > 80);
+      }
+      document.getElementById("ag-header")?.classList.toggle("is-scrolled", scrollEl.scrollTop > 4);
+    });
+
+    jumpBtn?.addEventListener("click", () => {
+      this.stickyBottom = true;
+      jumpBtn.classList.remove("is-visible");
+      this.scrollToBottom(true);
+    });
+
+    document.getElementById("ag-sidebar-close")?.addEventListener("click", () => {
+      this.sidebarOpen = false;
+      document.getElementById("ag-sidebar")?.classList.add("is-hidden");
+    });
+
+    document.getElementById("ag-new-chat-sidebar")?.addEventListener("click", () => this.startNewChatDraft());
+
+    const toggleMenu = (which: "plus" | "model" | "perms" | "ctx") => {
+      this.openMenu = this.openMenu === which ? "none" : which;
+      this.modelSubmenuId = null;
+      this.renderPopover();
+    };
+    document.getElementById("ag-plus-btn")?.addEventListener("click", () => toggleMenu("plus"));
+    document.getElementById("ag-target-pill")?.addEventListener("click", () => toggleMenu("model"));
+    document.getElementById("ag-sandbox-label")?.addEventListener("click", () => toggleMenu("perms"));
+    document.getElementById("ag-ctx-ring")?.addEventListener("click", () => toggleMenu("ctx"));
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && this.openMenu !== "none") {
+        this.openMenu = "none";
+        this.renderPopover();
+      }
+    });
+
+    const input = document.getElementById("ag-composer-input") as HTMLTextAreaElement | null;
+    const sendBtn = document.getElementById("ag-send-btn") as HTMLButtonElement | null;
+
+    input?.addEventListener("input", () => {
+      input.style.height = "auto";
+      input.style.height = `${Math.min(120, Math.max(40, input.scrollHeight))}px`;
+      const hasText = input.value.trim().length > 0;
+      if (sendBtn) {
+        sendBtn.disabled = !hasText;
+        if (this.run?.status === "running") {
+          sendBtn.style.display = hasText ? "inline-flex" : "none";
+        }
+      }
+    });
+
+    input?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        void this.handleComposerSubmit();
+      }
+    });
+
+    sendBtn?.addEventListener("click", () => void this.handleComposerSubmit());
+    document.getElementById("ag-stop-btn")?.addEventListener("click", () => void this.handleInterrupt());
+
+    this.bindDelegatedClicks();
+  }
+
+  private bindDelegatedClicks(): void {
+    if (this.delegatedBound) return;
+    this.delegatedBound = true;
+
+    this.root.addEventListener("click", (e) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+
+      const popItem = target.closest<HTMLElement>("[data-pop-action]");
+      if (popItem) {
+        this.handlePopoverAction(popItem.dataset.popAction || "");
+        return;
+      }
+      if (
+        this.openMenu !== "none" &&
+        !target.closest("#ag-popover-host") &&
+        !target.closest("#ag-plus-btn, #ag-target-pill, #ag-sandbox-label, #ag-ctx-ring")
+      ) {
+        this.openMenu = "none";
+        this.modelSubmenuId = null;
+        this.renderPopover();
+      }
+
+      const linkEl = target.closest<HTMLElement>("[data-open-link]");
+      if (linkEl) {
+        e.preventDefault();
+        const url = linkEl.dataset.openLink;
+        if (url && this.canOpenLinks) void this.app.openLink({ url });
+        return;
+      }
+
+      const fileUriEl = target.closest<HTMLElement>("[data-open-file-uri]");
+      if (fileUriEl) {
+        e.preventDefault();
+        const uri = fileUriEl.dataset.openFileUri || "";
+        if (uri) void this.openUriInAntigravity(uri);
+        return;
+      }
+
+      const copyBtn = target.closest<HTMLElement>("[data-copy-code]");
+      if (copyBtn) {
+        const pre = copyBtn.closest(".ag-code-block, .ag-term-card")?.querySelector("pre");
+        if (pre) {
+          void navigator.clipboard?.writeText(pre.textContent || "");
+          this.flashCopied(copyBtn);
+        }
+        return;
+      }
+
+      const copyMsgBtn = target.closest<HTMLElement>("[data-copy-msg]");
+      if (copyMsgBtn) {
+        const container = copyMsgBtn.closest<HTMLElement>("[data-raw-text]");
+        const rawText = container?.dataset.rawText || "";
+        void navigator.clipboard?.writeText(rawText);
+        this.showToast("Copied");
+        return;
+      }
+
+      const promptExpBtn = target.closest<HTMLElement>("[data-toggle-prompt]");
+      if (promptExpBtn) {
+        const body = promptExpBtn.parentElement?.querySelector<HTMLElement>(".ag-user-text");
+        if (body) {
+          const clamped = body.classList.toggle("ag-user-text-clamped");
+          promptExpBtn.textContent = clamped ? "Show full prompt" : "Show less";
+        }
+        return;
+      }
+
+      // Toggle native "[○ 5/5 steps]" checklist card
+      const stepsBtn = target.closest<HTMLElement>("[data-toggle-steps-card]");
+      if (stepsBtn) {
+        const key = stepsBtn.dataset.toggleStepsCard || "";
+        const card = document.getElementById(`ag-steps-card-${key}`);
+        if (card) {
+          const next = !card.classList.contains("is-open");
+          card.classList.toggle("is-open", next);
+          this.stepsCardOpenMap.set(key, next);
+        }
+        return;
+      }
+
+      // Accordion toggle
+      const accBtn = target.closest<HTMLElement>("[data-toggle-acc]");
+      if (accBtn) {
+        const key = accBtn.dataset.toggleAcc || "";
+        const host = accBtn.closest<HTMLElement>("[data-acc-container]");
+        if (host && key) {
+          const nextOpen = !host.classList.contains("is-open");
+          host.classList.toggle("is-open", nextOpen);
+          this.openMap.set(key, nextOpen);
+          this.userToggledKeys.add(key);
+        }
+        return;
+      }
+
+      const diffBtn = target.closest<HTMLElement>("[data-toggle-diff]");
+      if (diffBtn) {
+        void this.toggleFileDiff(
+          diffBtn.dataset.toggleDiff || "",
+          diffBtn.dataset.stageId || "",
+          Number(diffBtn.dataset.round || 0),
+          diffBtn.dataset.diffTarget || ""
+        );
+        return;
+      }
+
+      const openFileBtn = target.closest<HTMLElement>("[data-open-file]");
+      if (openFileBtn) {
+        void this.openFileInAntigravity(openFileBtn.dataset.openFile || "");
+        return;
+      }
+
+      const fullOutBtn = target.closest<HTMLElement>("[data-load-full-event]");
+      if (fullOutBtn) {
+        void this.loadFullEventOutput(fullOutBtn.dataset.loadFullEvent || "", fullOutBtn);
+        return;
+      }
+
+      const runBtn = target.closest<HTMLElement>("[data-select-run]");
+      if (runBtn) {
+        const rid = runBtn.dataset.selectRun || "";
+        if (rid && (rid !== this.activeRunId || this.forceEmptyNewChat)) {
+          this.switchRun(rid, true);
+        }
+        if (window.innerWidth <= 680) {
+          this.sidebarOpen = false;
+          document.getElementById("ag-sidebar")?.classList.add("is-hidden");
+        }
+        return;
+      }
+
+      if (target.closest("#ag-info-toggle")) {
+        this.infoOpen = !this.infoOpen;
+        this.patchHeader();
+        this.patchInfoDrawer();
+        return;
+      }
+      if (target.closest("#ag-sidebar-toggle")) {
+        this.sidebarOpen = !this.sidebarOpen;
+        document.getElementById("ag-sidebar")?.classList.toggle("is-hidden", !this.sidebarOpen);
+        if (this.sidebarOpen) void this.pollNow(true, 0);
+        return;
+      }
+    });
+  }
+
+  private flashCopied(btn: HTMLElement): void {
+    const label = btn.querySelector("span");
+    if (!label) return;
+    const orig = label.textContent;
+    label.textContent = "Copied";
+    window.setTimeout(() => {
+      label.textContent = orig;
+    }, 1200);
+  }
+
+  private startNewChatDraft(): void {
+    this.forceEmptyNewChat = true;
+    this.run = null;
+    this.resetRunBuffer("");
+    this.render();
+    (document.getElementById("ag-composer-input") as HTMLTextAreaElement | null)?.focus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Active Model / Permissions Resolution & Composer Popovers
+  // ---------------------------------------------------------------------------
+
+  private getEffectiveModelId(): string {
+    return (
+      (this.run?.model || "").trim() ||
+      this.selectedModel ||
+      this.codexDefaults?.model ||
+      this.codexModels[0]?.id ||
+      ""
+    );
+  }
+
+  private getEffectiveEffort(modelId?: string): string {
+    const mid = modelId ?? this.getEffectiveModelId();
+    const reg = this.codexModels.find((m) => m.id === mid);
+    const cur = (this.run?.reasoning_effort || "").trim() || this.selectedEffort || this.codexDefaults?.reasoning_effort || "";
+    if (cur && reg && reg.supported_reasoning_efforts.length > 0) {
+      const supported = reg.supported_reasoning_efforts.some((e) => e.effort === cur);
+      if (supported) return cur;
+    }
+    return cur || reg?.default_reasoning_effort || "medium";
+  }
+
+  private getEffectivePerm(): PermModeDef {
+    const sb = (this.run?.sandbox || "").trim() || this.selectedSandbox || this.codexDefaults?.sandbox || "workspace-write";
+    const ap =
+      (this.run?.approval_policy || "").trim() ||
+      this.selectedApproval ||
+      this.codexDefaults?.approval_policy ||
+      "never";
+    return resolvePermMode(sb, ap);
+  }
+
+  private getSettingsPerm(): PermModeDef {
+    const sb = this.codexDefaults?.sandbox || "workspace-write";
+    const ap = this.codexDefaults?.approval_policy || "never";
+    return resolvePermMode(sb, ap);
+  }
+
+  private modelIcon(modelId: string, size = 15): string {
+    const found = this.codexModels.find((m) => m.id === modelId);
+    const fam = found?.family || (/gpt|^o[134]|codex/i.test(modelId) ? "openai" : "other");
+    return fam === "openai" ? icons.openai(size) : icons.modelOther(size);
+  }
+
+  private async applyConfigChange(patch: {
+    model?: string;
+    reasoning_effort?: string;
+    sandbox?: string;
+    approval_policy?: string;
+  }): Promise<void> {
+    if (patch.model !== undefined) this.selectedModel = patch.model;
+    if (patch.reasoning_effort !== undefined) this.selectedEffort = patch.reasoning_effort;
+    if (patch.sandbox !== undefined) this.selectedSandbox = patch.sandbox;
+    if (patch.approval_policy !== undefined) this.selectedApproval = patch.approval_policy;
+
+    if (this.run) {
+      if (patch.model !== undefined) this.run.model = patch.model;
+      if (patch.reasoning_effort !== undefined) this.run.reasoning_effort = patch.reasoning_effort;
+      if (patch.sandbox !== undefined) this.run.sandbox = patch.sandbox;
+      if (patch.approval_policy !== undefined) this.run.approval_policy = patch.approval_policy;
+    }
+    this.patchComposer();
+
+    try {
+      const res = await this.app.callServerTool({
+        name: "forge_app_user_action",
+        arguments: {
+          run_id: this.run?.run_id || "",
+          action: "set_config",
+          ...patch,
+        },
+      });
+      const sc = extractStructured(res);
+      if (sc?.run && this.run && sc.run.run_id === this.run.run_id) {
+        this.run = sc.run as RunMeta;
+        this.patchComposer();
+      }
+    } catch (err) {
+      this.showToast(`Config update error: ${String(err)}`);
+    }
+  }
+
+  private async refreshRegisteredModels(): Promise<void> {
+    if (this.refreshingModels) return;
+    this.refreshingModels = true;
+    this.renderPopover();
+    try {
+      const res = await this.app.callServerTool({
+        name: "forge_app_user_action",
+        arguments: { action: "refresh_models" },
+      });
+      const sc = extractStructured(res);
+      if (Array.isArray(sc?.codex_models)) this.codexModels = sc.codex_models;
+      if (sc?.codex_defaults && typeof sc.codex_defaults === "object") this.codexDefaults = sc.codex_defaults;
+      this.showToast(`Synced ${this.codexModels.length} Codex models`);
+    } catch {
+      this.showToast("Failed to sync Codex models");
+    } finally {
+      this.refreshingModels = false;
+      this.patchComposer();
+    }
+  }
+
+  private getDisplayModels(): CodexRegisteredModel[] {
+    if (this.codexModels.length > 0) return this.codexModels;
+    const activeId = this.getEffectiveModelId();
+    const activeEffort = this.getEffectiveEffort(activeId);
+    if (!activeId) return [];
+    return [
+      {
+        id: activeId,
+        display_name: formatShortModelLabel(activeId),
+        family: /gpt|^o[134]|codex/i.test(activeId) ? "openai" : "other",
+        is_default: true,
+        default_reasoning_effort: activeEffort,
+        supported_reasoning_efforts: [
+          { effort: "low" },
+          { effort: "medium" },
+          { effort: "high" },
+          { effort: "xhigh" },
+          { effort: "max" },
+          { effort: "ultra" },
+        ],
+      },
+    ];
+  }
+
+  private handlePopoverAction(action: string): void {
+    if (action === "model-back") {
+      this.modelSubmenuId = null;
+      this.renderPopover();
+      return;
+    }
+    if (action === "open-usage") {
+      this.modelSubmenuId = null;
+      this.openMenu = "ctx";
+      this.renderPopover();
+      return;
+    }
+    if (action === "refresh-models") {
+      void this.refreshRegisteredModels();
+      return;
+    }
+    if (action.startsWith("model-efforts:")) {
+      this.modelSubmenuId = action.slice("model-efforts:".length);
+      this.renderPopover();
+      return;
+    }
+    if (action.startsWith("model-select:")) {
+      const mid = action.slice("model-select:".length);
+      const curModel = this.getEffectiveModelId();
+      const targetModel = this.getDisplayModels().find((m) => m.id === mid);
+      // Clicking the already-selected model opens its reasoning effort picker
+      if (mid === curModel && targetModel && targetModel.supported_reasoning_efforts.length > 1) {
+        this.modelSubmenuId = mid;
+        this.renderPopover();
+        return;
+      }
+      const nextEffort = this.getEffectiveEffort(mid);
+      this.openMenu = "none";
+      this.modelSubmenuId = null;
+      void this.applyConfigChange({ model: mid, reasoning_effort: nextEffort });
+      return;
+    }
+    if (action.startsWith("effort-select:")) {
+      const payload = action.slice("effort-select:".length);
+      const sep = payload.lastIndexOf("|");
+      if (sep > 0) {
+        const mid = payload.slice(0, sep);
+        const eff = payload.slice(sep + 1);
+        this.openMenu = "none";
+        this.modelSubmenuId = null;
+        void this.applyConfigChange({ model: mid, reasoning_effort: eff });
+      }
+      return;
+    }
+    if (action.startsWith("perm:")) {
+      const key = action.slice(5) as PermModeKey;
+      const mode = PERM_MODES.find((p) => p.key === key);
+      if (mode) {
+        this.openMenu = "none";
+        void this.applyConfigChange({ sandbox: mode.sandbox, approval_policy: mode.approvalPolicy });
+      }
+      return;
+    }
+    if (action === "files" || action === "folder" || action === "mentions") {
+      this.insertIntoComposer("@");
+      return;
+    }
+    if (action === "actions") {
+      this.insertIntoComposer("/");
+      return;
+    }
+    this.openMenu = "none";
+    this.renderPopover();
+    this.showToast("Not available in Codex subagent panel");
+  }
+
+  private insertIntoComposer(text: string): void {
+    const input = document.getElementById("ag-composer-input") as HTMLTextAreaElement | null;
+    this.openMenu = "none";
+    this.modelSubmenuId = null;
+    this.renderPopover();
+    if (!input) return;
+    input.focus();
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    input.value = input.value.slice(0, start) + text + input.value.slice(end);
+    input.selectionStart = input.selectionEnd = start + text.length;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  private renderPopover(): void {
+    const host = document.getElementById("ag-popover-host");
+    if (!host) return;
+    const expanded: Record<string, boolean> = {
+      "ag-plus-btn": this.openMenu === "plus",
+      "ag-target-pill": this.openMenu === "model",
+      "ag-sandbox-label": this.openMenu === "perms",
+      "ag-ctx-ring": this.openMenu === "ctx",
+    };
+    for (const [id, val] of Object.entries(expanded)) {
+      document.getElementById(id)?.setAttribute("aria-expanded", String(val));
+    }
+    if (this.openMenu === "none") {
+      if (host.innerHTML) host.innerHTML = "";
+      host.dataset.sig = "";
+      return;
+    }
+    const html =
+      this.openMenu === "plus"
+        ? this.plusMenuHtml()
+        : this.openMenu === "model"
+          ? this.modelMenuHtml()
+          : this.openMenu === "perms"
+            ? this.permsMenuHtml()
+            : this.ctxMenuHtml();
+    if (host.dataset.sig !== html) {
+      host.dataset.sig = html;
+      host.innerHTML = html;
+      this.positionPopover();
+    }
+  }
+
+  /** Anchor the popover to its trigger button exactly like the native overlays. */
+  private positionPopover(): void {
+    const host = document.getElementById("ag-popover-host");
+    const pop = host?.querySelector<HTMLElement>(".ag-popover");
+    if (!host || !pop) return;
+    const openerId =
+      this.openMenu === "plus"
+        ? "ag-plus-btn"
+        : this.openMenu === "model"
+          ? "ag-target-pill"
+          : this.openMenu === "perms"
+            ? "ag-sandbox-label"
+            : "ag-ctx-ring";
+    const btn = document.getElementById(openerId);
+    if (!btn) return;
+    const br = btn.getBoundingClientRect();
+    const hr = host.getBoundingClientRect();
+    pop.classList.add("ag-anchored");
+    pop.style.bottom = `${Math.round(hr.bottom - br.top + 4)}px`;
+    if (this.openMenu === "plus" || this.openMenu === "model") {
+      const leftPx = Math.max(0, Math.round(br.left - hr.left));
+      pop.style.left = `${leftPx}px`;
+    } else {
+      const rightPx = Math.max(0, Math.round(hr.right - br.right));
+      pop.style.right = `${rightPx}px`;
+    }
+  }
+
+  /** Native 1:1 "Add Context" menu (+ button). */
+  private plusMenuHtml(): string {
+    const items: Array<{ act: string; label: string; ico: string; trail?: string }> = [
+      { act: "files", label: "Files", ico: icons.attachFile(16) },
+      { act: "folder", label: "Folder", ico: icons.folder(16) },
+      { act: "mentions", label: "Mentions", ico: icons.mentions(16) },
+      { act: "actions", label: "Actions", ico: icons.actionsSlash(16) },
+      { act: "browser", label: "Browser", ico: icons.browser(16) },
+      { act: "drive", label: "Drive", ico: icons.drive(16), trail: "Set up" },
+    ];
+    return `
+      <div class="ag-popover ag-pop-context is-left" role="menu">
+        <div class="ag-overlay-head">Add Context</div>
+        ${items
+          .map(
+            (it) =>
+              `<button type="button" class="ag-overlay-item" role="menuitem" data-pop-action="${it.act}">
+                <span class="ag-oi-ico">${it.ico}</span>
+                <span class="ag-oi-title">${it.label}</span>
+                ${it.trail ? `<span class="ag-oi-link">${it.trail}</span>` : ""}
+              </button>`
+          )
+          .join("")}
+      </div>`;
+  }
+
+  /** Native 1:1 "Model" selector menu — strictly registered Codex models (zero Gemini). */
+  private modelMenuHtml(): string {
+    const activeId = this.getEffectiveModelId();
+    const activeEffort = this.getEffectiveEffort(activeId);
+    const models = this.getDisplayModels();
+    const isStaleBackend = this.codexModels.length === 0;
+
+    // Reasoning Effort sub-view when user clicks a model's chevron or active model
+    if (this.modelSubmenuId) {
+      const target = models.find((m) => m.id === this.modelSubmenuId);
+      if (target) {
+        const effList =
+          target.supported_reasoning_efforts && target.supported_reasoning_efforts.length > 0
+            ? target.supported_reasoning_efforts
+            : [{ effort: "low" }, { effort: "medium" }, { effort: "high" }, { effort: "max" }];
+        const curEffForTarget = target.id === activeId ? activeEffort : target.default_reasoning_effort || activeEffort;
+        return `
+          <div class="ag-popover ag-pop-model is-left" role="menu">
+            <button type="button" class="ag-overlay-back" data-pop-action="model-back">
+              ${icons.chevronLeft(15)}
+              <span>${escapeHtml(target.display_name)}</span>
+              <span class="ag-oi-sub" style="margin-left:auto">Effort</span>
+            </button>
+            <div class="ag-overlay-sep"></div>
+            <div class="ag-model-list">
+              ${effList
+                .map((opt) => {
+                  const sel = target.id === activeId && opt.effort === curEffForTarget;
+                  const lbl = formatEffortLabel(opt.effort);
+                  const isDef = opt.effort === target.default_reasoning_effort;
+                  return `<button type="button" class="ag-overlay-item ag-model-item" role="menuitem" data-pop-action="effort-select:${escapeHtml(target.id)}|${escapeHtml(opt.effort)}">
+                    <span class="ag-oi-model">${escapeHtml(lbl)}</span>
+                    ${isDef ? `<span class="ag-overlay-badge">Default</span>` : ""}
+                    <span class="ag-overlay-check">${sel ? icons.check(15) : ""}</span>
+                  </button>`;
+                })
+                .join("")}
+            </div>
+          </div>`;
+      }
+    }
+
+    const providerName = (this.codexDefaults?.model_provider || "codex").trim();
+    const providerTitle = providerName ? `Codex · ${providerName}` : "Codex CLI";
+    const rowsHtml = models
+      .map((m) => {
+        const isSel = m.id === activeId;
+        const effText = formatEffortLabel(isSel ? activeEffort : m.default_reasoning_effort);
+        const showNewTag = !m.is_default && /6\.2/i.test(m.id);
+        const badgeHtml = m.is_default
+          ? `<span class="ag-overlay-badge">Default${icons.info(11)}</span>`
+          : showNewTag
+            ? `<span class="ag-overlay-badge">New${icons.info(11)}</span>`
+            : "";
+        return `
+          <div class="ag-model-row-wrap">
+            <button type="button" class="ag-overlay-item ag-model-item" role="menuitem" data-pop-action="model-select:${escapeHtml(m.id)}" title="${escapeHtml(m.description || m.id)}">
+              <span class="ag-oi-ico">${this.modelIcon(m.id, 15)}</span>
+              <span class="ag-oi-model">${escapeHtml(m.display_name)}</span>
+              ${effText ? `<span class="ag-oi-sub ag-effort-link" data-pop-action="model-efforts:${escapeHtml(m.id)}" title="Choose reasoning effort">${escapeHtml(effText)}</span>` : ""}
+              ${badgeHtml}
+              ${
+                isSel
+                  ? `<span class="ag-overlay-check">${icons.check(15)}</span>`
+                  : `<span class="ag-overlay-check is-dim ag-effort-trigger" data-pop-action="model-efforts:${escapeHtml(m.id)}" title="Choose reasoning effort">${icons.chevronRight(14)}</span>`
+              }
+            </button>
+          </div>`;
+      })
+      .join("");
+
+    const footSub = isStaleBackend
+      ? "Reload codex-forge MCP to sync models"
+      : `${models.length} registered model${models.length === 1 ? "" : "s"}`;
+
+    return `
+      <div class="ag-popover ag-pop-model is-left" role="menu">
+        <div class="ag-overlay-head">Model</div>
+        <div class="ag-model-list">${rowsHtml || `<div class="ag-overlay-empty">No Codex models found</div>`}</div>
+        <div class="ag-overlay-sep"></div>
+        <button type="button" class="ag-overlay-item ag-model-item" role="menuitem" data-pop-action="open-usage">
+          <span class="ag-oi-ico">${icons.speed(16)}</span>
+          <span class="ag-oi-title">View Usage</span>
+          <span class="ag-overlay-check is-dim">${icons.chevronRight(14)}</span>
+        </button>
+        <div class="ag-overlay-sep"></div>
+        <div class="ag-model-foot">
+          <div class="ag-model-foot-info">
+            <div class="ag-model-foot-title">${escapeHtml(providerTitle)}</div>
+            <div class="ag-model-foot-sub">${escapeHtml(footSub)}</div>
+          </div>
+          <button type="button" class="ag-model-foot-btn" data-pop-action="refresh-models" ${this.refreshingModels ? "disabled" : ""}>
+            ${this.refreshingModels ? "Syncing…" : "Refresh"}
+          </button>
+        </div>
+      </div>`;
+  }
+
+  /** Native 1:1 "Local Permissions" menu (distinct Eye / Lock / Shield / Shield-! icons + From settings ⓘ). */
+  private permsMenuHtml(): string {
+    const activePerm = this.getEffectivePerm();
+    const settingsPerm = this.getSettingsPerm();
+    return `
+      <div class="ag-popover ag-pop-perms is-right" role="menu">
+        <div class="ag-overlay-head">Local Permissions</div>
+        ${PERM_MODES.map((m) => {
+          const isSel = m.key === activePerm.key;
+          const isFromSettings = m.key === settingsPerm.key;
+          return `<button type="button" class="ag-overlay-item ag-overlay-item-stacked" role="menuitem" data-pop-action="perm:${m.key}">
+            <span class="ag-oi-ico">${m.icon(17)}</span>
+            <span class="ag-oi-body">
+              <span class="ag-oi-title">${escapeHtml(m.label)}${
+                isFromSettings ? `<span class="ag-overlay-badge">From settings${icons.info(11)}</span>` : ""
+              }</span>
+              <span class="ag-oi-desc">${escapeHtml(m.desc)}</span>
+            </span>
+            <span class="ag-overlay-check">${isSel ? icons.check(15) : ""}</span>
+          </button>`;
+        }).join("")}
+      </div>`;
+  }
+
+  /** Native "Context Window" popover (context section only). */
+  private ctxMenuHtml(): string {
+    const tu = this.run?.token_usage || {};
+    const used = Number(tu.total_tokens || 0);
+    const win = Number(tu.context_window || 200000);
+    const cached = Number(tu.cached_input_tokens || 0);
+    const conv = Math.max(0, used - cached);
+    const free = Math.max(0, win - used);
+    const pct = win > 0 ? Math.min(100, Math.round((used / win) * 100)) : 0;
+    const segPct = (n: number) => (win > 0 ? ((n / win) * 100).toFixed(2) : "0");
+    const tok = (n: number) => formatTokens(n) || "0";
+    return `
+      <div class="ag-popover is-right ag-ctx-pop" role="dialog" aria-label="Context window">
+        <div class="ag-ctx-section">
+          <div class="ag-ctx-title">Context Window</div>
+          <div class="ag-ctx-row"><span>${pct}% used</span><span class="ag-ctx-tokens">${tok(used)} of ${tok(win)} tokens</span></div>
+          <div class="ag-ctx-bar">
+            <div style="width:${segPct(cached)}%;background:rgb(0 0 0 / 0.7)"></div>
+            <div style="width:${segPct(conv)}%;background:rgb(0 0 0 / 0.4)"></div>
+          </div>
+          <dl class="ag-ctx-legend">
+            <span class="ag-ctx-dot is-instr"></span><dt>Instructions and tools</dt><dd>${tok(cached)}</dd>
+            <span class="ag-ctx-dot is-conv"></span><dt>Conversation</dt><dd>${tok(conv)}</dd>
+            <span class="ag-ctx-dot is-free"></span><dt>Free</dt><dd>${tok(free)}</dd>
+          </dl>
+          <p class="ag-ctx-note">Counts update as Codex streams this conversation.</p>
+        </div>
+      </div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sidebar, Minimal Header & Drawers
+  // ---------------------------------------------------------------------------
+
+  private patchSidebar(): void {
+    const listEl = document.getElementById("ag-sidebar-list");
+    if (!listEl) return;
+    if (this.runs.length === 0) {
+      listEl.innerHTML = `<div style="padding:14px 10px;font-size:12px;color:var(--ag-text-muted);">No sessions yet.</div>`;
+      return;
+    }
+    const html = this.runs
+      .map((item) => {
+        const selected = !this.forceEmptyNewChat && item.run_id === this.activeRunId;
+        return `
+          <button type="button" class="ag-run-item ${selected ? "is-selected" : ""}" data-select-run="${escapeHtml(item.run_id)}">
+            <div class="ag-run-item-top">
+              <span class="ag-run-dot ${escapeHtml(item.status)}"></span>
+              <span class="ag-run-item-title">${escapeHtml(item.title || item.run_id)}</span>
+            </div>
+            <div class="ag-run-item-meta">
+              <span>${escapeHtml(item.status)}</span>
+            </div>
+          </button>`;
+      })
+      .join("");
+    if (listEl.dataset.sig !== html) {
+      listEl.dataset.sig = html;
+      listEl.innerHTML = html;
+    }
+  }
+
+  private patchHeader(): void {
+    const hdr = document.getElementById("ag-header");
+    if (!hdr) return;
+
+    if (!this.run) {
+      const sig = `empty`;
+      if (hdr.dataset.sig === sig) return;
+      hdr.dataset.sig = sig;
+      hdr.innerHTML = `
+        <div class="ag-header-left">
+          <button type="button" class="ag-icon-btn" id="ag-sidebar-toggle" title="Sessions">${icons.sidebar(14)}</button>
+          <span class="ag-title">Codex Forge</span>
+        </div>`;
+      return;
+    }
+
+    const r = this.run;
+    const isRunning = r.status === "running";
+    const nowServer = Date.now() + this.serverOffsetMs;
+    const elapsed = r.turn_started_at_ms && isRunning ? formatWorkedDuration(nowServer - r.turn_started_at_ms) : "";
+
+    const sig = `${r.run_id}|${r.title}|${r.status}|${r.active_focus}|${this.infoOpen}`;
+    if (hdr.dataset.sig === sig) return;
+    hdr.dataset.sig = sig;
+
+    hdr.innerHTML = `
+      <div class="ag-header-left">
+        <button type="button" class="ag-icon-btn" id="ag-sidebar-toggle" title="Sessions">${icons.sidebar(14)}</button>
+        <span class="ag-title" title="${escapeHtml(r.title)}">${escapeHtml(r.title)}</span>
+        ${
+          isRunning
+            ? `<span class="ag-status-inline">${icons.spinner(12)}${shimmerText(escapeHtml(r.active_focus || "Working…"))}<span class="ag-dur" id="ag-live-elapsed">${elapsed}</span></span>`
+            : ""
+        }
+      </div>
+      <div class="ag-header-actions">
+        <button type="button" class="ag-icon-btn ${this.infoOpen ? "is-active" : ""}" id="ag-info-toggle" title="Session details">${icons.info(14)}</button>
+      </div>`;
+  }
+
+  private patchInfoDrawer(): void {
+    const wrap = document.getElementById("ag-info-wrap");
+    const acc = document.getElementById("ag-info-acc");
+    const inner = document.getElementById("ag-info-inner");
+    if (!wrap || !acc || !inner) return;
+    const isOpen = this.infoOpen && Boolean(this.run);
+    acc.classList.toggle("is-open", isOpen);
+    wrap.classList.toggle("has-open", isOpen);
+    if (!isOpen || !this.run) return;
+
+    const r = this.run;
+    const tokStr = formatTokens(r.token_usage?.total_tokens);
+    const html = `
+      <span class="ag-info-kv"><span class="ag-info-k">Thread</span><span class="ag-info-v">${escapeHtml(r.thread_id ? r.thread_id.slice(0, 14) : "pending")}</span></span>
+      ${r.model ? `<span class="ag-info-kv"><span class="ag-info-k">Model</span><span class="ag-info-v">${escapeHtml(r.model)}</span></span>` : ""}
+      <span class="ag-info-kv"><span class="ag-info-k">Sandbox</span><span class="ag-info-v">${escapeHtml(r.sandbox)}</span></span>
+      ${tokStr ? `<span class="ag-info-kv"><span class="ag-info-k">Tokens</span><span class="ag-info-v">${tokStr}</span></span>` : ""}
+      <span class="ag-info-kv"><span class="ag-info-k">Workspace</span><span class="ag-info-v">${escapeHtml(r.cwd)}</span></span>`;
+    if (inner.dataset.sig !== html) {
+      inner.dataset.sig = html;
+      inner.innerHTML = html;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1:1 Native Antigravity 2.0 Trajectory Patcher
+  // ---------------------------------------------------------------------------
+
+  private patchPanelTrajectory(): void {
+    const emptyHost = document.getElementById("ag-empty-host");
+    const timelineHost = document.getElementById("ag-timeline");
+    if (!emptyHost || !timelineHost) return;
+
+    if (!this.run) {
+      if (!emptyHost.innerHTML) {
+        emptyHost.innerHTML = `
+          <div class="ag-empty">
+            ${icons.sparkColor(26)}
+            <div class="ag-empty-title">Codex Subagent</div>
+            <div class="ag-empty-desc">
+              Ask Codex directly below, or delegate tasks from Antigravity as a native persistent Codex subagent.
+            </div>
+          </div>`;
+      }
+      timelineHost.innerHTML = "";
+      return;
+    }
+
+    emptyHost.innerHTML = "";
+    const turns = buildNativeTurns(this.events, this.liveItems, null);
+    this.patchTurnsContainer(timelineHost, turns, false);
+  }
+
+  private patchTurnsContainer(host: HTMLElement, turns: TurnSegment[], compactInline: boolean): void {
+    const activeStreamKeys = new Set<string>();
+    const existing = new Map<string, HTMLElement>();
+    for (const ch of Array.from(host.children) as HTMLElement[]) {
+      if (ch.dataset.turnKey) existing.set(ch.dataset.turnKey, ch);
+    }
+
+    const desired = new Set<string>();
+    let changed = false;
+
+    for (let i = 0; i < turns.length; i++) {
+      const turn = turns[i];
+      const isLatestTurn = i === turns.length - 1;
+      desired.add(turn.key);
+      let el = existing.get(turn.key);
+      if (!el) {
+        el = document.createElement("div");
+        el.className = "ag-entry";
+        el.style.display = "flex";
+        el.style.flexDirection = "column";
+        el.style.gap = "2px";
+        el.dataset.turnKey = turn.key;
+        changed = true;
+      }
+      this.patchSingleTurn(el, turn, isLatestTurn, activeStreamKeys, compactInline);
+      if (host.children[i] !== el) {
+        host.insertBefore(el, host.children[i] || null);
+        changed = true;
+      }
+    }
+
+    for (const ch of Array.from(host.children) as HTMLElement[]) {
+      if (!ch.dataset.turnKey || !desired.has(ch.dataset.turnKey)) ch.remove();
+    }
+
+    this.streamEngine.pruneExcept(activeStreamKeys);
+    if (changed && this.stickyBottom && !compactInline) {
+      this.scrollToBottom(false);
+    }
+  }
+
+  private patchSingleTurn(
+    el: HTMLElement,
+    turn: TurnSegment,
+    isLatestTurn: boolean,
+    activeStreamKeys: Set<string>,
+    compactInline: boolean
+  ): void {
+    // Ensure stable sub-containers inside the turn so live updates never destroy open accordions
+    if (!el.dataset.slotsReady) {
+      el.dataset.slotsReady = "1";
+      el.innerHTML = `
+        <div data-slot="prompt"></div>
+        <div data-slot="work"></div>
+        <div data-slot="messages" style="display:flex;flex-direction:column;gap:10px;"></div>
+        <div data-slot="footer" style="display:flex;flex-direction:column;gap:8px;"></div>`;
+    }
+    const promptSlot = el.querySelector<HTMLElement>('[data-slot="prompt"]')!;
+    const workSlot = el.querySelector<HTMLElement>('[data-slot="work"]')!;
+    const msgSlot = el.querySelector<HTMLElement>('[data-slot="messages"]')!;
+    const footSlot = el.querySelector<HTMLElement>('[data-slot="footer"]')!;
+
+    // 1. Right-aligned User Bubble (hidden inside compact inline card)
+    if (turn.prompt && !compactInline) {
+      const p = turn.prompt;
+      const sig = `${p.key}`;
+      if (promptSlot.dataset.sig !== sig) {
+        promptSlot.dataset.sig = sig;
+        const isSteer = p.kind === "steer";
+        const text = String(isSteer ? p.payload?.message || p.summary : p.payload?.prompt || "").trim();
+        const isLong = text.length > 260 || text.split("\n").length > 4;
+        const relTime = formatRelativeTime(p.tsMs, this.serverOffsetMs);
+        promptSlot.innerHTML = `<div class="ag-user-turn" data-raw-text="${escapeHtml(text)}"><div class="ag-user-bubble ${isSteer ? "is-steer" : ""}">${isSteer ? `<div class="ag-user-tag">Steer</div>` : ""}<div class="ag-user-text ${isLong ? "ag-user-text-clamped" : ""}">${escapeHtml(text)}</div>${isLong ? `<button type="button" class="ag-user-expand-btn" data-toggle-prompt="1">Show full prompt</button>` : ""}</div><div class="ag-user-foot">${relTime ? `<span>${escapeHtml(relTime)}</span>` : ""}<button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy prompt">${icons.copy(12)}</button></div></div>`;
+      }
+    } else if (promptSlot.innerHTML) {
+      promptSlot.innerHTML = "";
+    }
+
+    // 2. Native "Worked for Xs ∨  [○ N/M steps]" Collapsible Work Block
+    const planSteps: PlanStep[] = isLatestTurn ? this.run?.plan_steps || [] : [];
+    const multiStages = isLatestTurn && this.run && this.run.stages.length > 1 ? this.run.stages : [];
+    const checklistItems =
+      planSteps.length > 0
+        ? planSteps.map((ps) => ({
+            title: ps.step,
+            done: ps.status === "completed",
+            active: ps.status === "inProgress",
+          }))
+        : multiStages.map((st) => ({
+            title: st.title,
+            done: st.status === "passed" || st.status === "user_approved",
+            active: st.status === "running",
+          }));
+
+    if (turn.workBlocks.length > 0 || checklistItems.length > 0) {
+      const workAccKey = `work:${turn.key}`;
+      const hasFinalAnswer = turn.finalMessages.length > 0 && !turn.finalMessages.every((m) => m.isLive && !m.payload?.text);
+      // Native Antigravity rule: open while running; smoothly collapses to "Worked for Xs >" once final answer arrives!
+      const defaultOpen = turn.workHasLive || !hasFinalAnswer;
+      const isOpen = this.userToggledKeys.has(workAccKey) ? (this.openMap.get(workAccKey) ?? defaultOpen) : defaultOpen;
+
+      let workEl = workSlot.querySelector<HTMLElement>(".ag-work-block");
+      const safeStepsId = turn.key.replace(/[^a-zA-Z0-9_-]/g, "");
+      if (!workEl) {
+        workSlot.innerHTML = `
+          <div class="ag-work-block ${isOpen ? "is-open" : ""}" data-acc-container="1">
+            <div class="ag-disc-head-line" data-work-head="1"></div>
+            <div class="ag-accordion-body ${this.stepsCardOpenMap.get(safeStepsId) ? "is-open" : ""}" id="ag-steps-card-${safeStepsId}">
+              <div class="ag-accordion-inner" data-steps-card-host="1"></div>
+            </div>
+            <div class="ag-accordion-body">
+              <div class="ag-accordion-inner">
+                <div class="ag-indent-1" data-work-children="1"></div>
+              </div>
+            </div>
+          </div>`;
+        workEl = workSlot.querySelector<HTMLElement>(".ag-work-block")!;
+      } else {
+        workEl.classList.toggle("is-open", isOpen);
+      }
+
+      const headLine = workEl.querySelector<HTMLElement>("[data-work-head]")!;
+      const durText = formatWorkedDuration(turn.workDurationMs);
+      const workLabel = turn.workHasLive
+        ? this.run?.active_focus || "Working…"
+        : durText
+          ? `Worked for ${durText}`
+          : "Worked";
+
+      const doneCount = checklistItems.filter((c) => c.done).length;
+      const stepsPillHtml =
+        checklistItems.length > 0
+          ? `<button type="button" class="ag-steps-pill" data-toggle-steps-card="${safeStepsId}">
+               ${icons.progressRing(doneCount / checklistItems.length, 13)}
+               <span>${doneCount}/${checklistItems.length} steps</span>
+             </button>`
+          : "";
+
+      const headSig = `${turn.workHasLive}|${workLabel}|${doneCount}/${checklistItems.length}`;
+      headLine.classList.toggle("has-steps-pill", checklistItems.length > 0);
+      if (headLine.dataset.sig !== headSig) {
+        headLine.dataset.sig = headSig;
+        headLine.innerHTML = `
+          <button type="button" class="ag-disc-row" data-toggle-acc="${escapeHtml(workAccKey)}">
+            ${turn.workHasLive ? icons.spinner(12) : ""}
+            ${shimmerLabel(workLabel, turn.workHasLive)}
+            ${icons.chevronRight(11)}
+          </button>
+          ${stepsPillHtml}`;
+      }
+
+      // Checklist Card (matches Screenshot 6!)
+      const cardHost = workEl.querySelector<HTMLElement>("[data-steps-card-host]")!;
+      if (checklistItems.length > 0) {
+        const cardSig = checklistItems.map((c) => `${c.title}:${c.done}:${c.active}`).join("|");
+        if (cardHost.dataset.sig !== cardSig) {
+          cardHost.dataset.sig = cardSig;
+          cardHost.innerHTML = `
+            <div class="ag-steps-card">
+              ${checklistItems
+                .map((c) => {
+                  const ico = c.done
+                    ? icons.checkCircleMono(14)
+                    : c.active
+                      ? icons.spinner(13)
+                      : `<span class="ag-step-dot-pending"></span>`;
+                  return `<div class="ag-step-check-row ${c.active ? "is-active" : ""}">${ico}<span>${escapeHtml(c.title)}</span></div>`;
+                })
+                .join("")}
+            </div>`;
+        }
+      } else if (cardHost.innerHTML) {
+        cardHost.innerHTML = "";
+      }
+
+      // Work children (Explored files ∨, Thought for 12s ∨, intermediate commentary)
+      const childrenHost = workEl.querySelector<HTMLElement>("[data-work-children]")!;
+      this.patchWorkBlocks(childrenHost, turn.workBlocks, activeStreamKeys, compactInline);
+    } else if (workSlot.innerHTML) {
+      workSlot.innerHTML = "";
+    }
+
+    // 3. Final Assistant Message(s)
+    const existingMsgs = new Map<string, HTMLElement>();
+    for (const ch of Array.from(msgSlot.children) as HTMLElement[]) {
+      if (ch.dataset.msgKey) existingMsgs.set(ch.dataset.msgKey, ch);
+    }
+    const keptMsgs = new Set<string>();
+    for (let i = 0; i < turn.finalMessages.length; i++) {
+      const m = turn.finalMessages[i];
+      keptMsgs.add(m.key);
+      let mEl = existingMsgs.get(m.key);
+      if (!mEl) {
+        mEl = document.createElement("div");
+        mEl.dataset.msgKey = m.key;
+      }
+      this.patchAssistantMessage(mEl, m, activeStreamKeys, compactInline, i === turn.finalMessages.length - 1);
+      if (msgSlot.children[i] !== mEl) msgSlot.insertBefore(mEl, msgSlot.children[i] || null);
+    }
+    for (const ch of Array.from(msgSlot.children) as HTMLElement[]) {
+      if (!ch.dataset.msgKey || !keptMsgs.has(ch.dataset.msgKey)) ch.remove();
+    }
+
+    // 4. Footer: Only surface receipt inline if critical file/turn anomalies exist (keep clean like native Antigravity!)
+    const footerItems: Array<{ key: string; html: string }> = [];
+    if (turn.receipt) {
+      const r = turn.receipt.payload || {};
+      const emptyFiles: string[] = r.empty_files || [];
+      const missingFiles: string[] = r.missing_files || [];
+      const criticalWarn = emptyFiles.length > 0 || missingFiles.length > 0 || r.turn_status === "failed";
+      if (criticalWarn) {
+        footerItems.push({ key: turn.receipt.key, html: this.renderReceiptHtml(turn.receipt, true) });
+      }
+    }
+    for (const bn of turn.banners) {
+      footerItems.push({ key: bn.key, html: this.renderBannerHtml(bn) });
+    }
+    const footSig = footerItems.map((f) => f.key).join("|");
+    if (footSlot.dataset.sig !== footSig) {
+      footSlot.dataset.sig = footSig;
+      footSlot.innerHTML = footerItems.map((f) => f.html).join("");
+    }
+  }
+
+  private patchWorkBlocks(
+    host: HTMLElement,
+    blocks: WorkSubBlock[],
+    activeStreamKeys: Set<string>,
+    compactInline: boolean
+  ): void {
+    const existing = new Map<string, HTMLElement>();
+    for (const ch of Array.from(host.children) as HTMLElement[]) {
+      if (ch.dataset.wbKey) existing.set(ch.dataset.wbKey, ch);
+    }
+    const kept = new Set<string>();
+
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i];
+      kept.add(blk.key);
+      let el = existing.get(blk.key);
+      if (!el) {
+        el = document.createElement("div");
+        el.dataset.wbKey = blk.key;
+      }
+
+      if (blk.type === "thought") {
+        this.patchThoughtElement(el, blk.step, activeStreamKeys, compactInline);
+      } else if (blk.type === "activity_group") {
+        this.patchNativeGroupElement(el, blk, activeStreamKeys);
+      } else {
+        this.patchAssistantMessage(el, blk.step, activeStreamKeys, true, false);
+      }
+
+      if (host.children[i] !== el) host.insertBefore(el, host.children[i] || null);
+    }
+
+    for (const ch of Array.from(host.children) as HTMLElement[]) {
+      if (!ch.dataset.wbKey || !kept.has(ch.dataset.wbKey)) ch.remove();
+    }
+  }
+
+  private patchThoughtElement(
+    el: HTMLElement,
+    st: UnifiedStep,
+    activeStreamKeys: Set<string>,
+    compactInline: boolean
+  ): void {
+    const key = st.key;
+    const summaryParts: string[] = Array.isArray(st.payload?.summary) ? st.payload.summary : [];
+    const contentParts: string[] = Array.isArray(st.payload?.content) ? st.payload.content : [];
+    const combined = [...summaryParts, ...contentParts].filter(Boolean).join("\n\n");
+
+    const defaultOpen = st.isLive;
+    const isOpen = this.userToggledKeys.has(key) ? (this.openMap.get(key) ?? defaultOpen) : defaultOpen;
+
+    let thoughtEl = el.querySelector<HTMLElement>(".ag-thought");
+    if (!thoughtEl) {
+      el.innerHTML = `
+        <div class="ag-thought ${isOpen ? "is-open" : ""}" data-acc-container="1">
+          <button type="button" class="ag-disc-row" data-toggle-acc="${escapeHtml(key)}"></button>
+          <div class="ag-accordion-body">
+            <div class="ag-accordion-inner">
+              <div class="ag-thought-prose" data-thought-body="1"></div>
+            </div>
+          </div>
+        </div>`;
+      thoughtEl = el.querySelector<HTMLElement>(".ag-thought")!;
+    } else {
+      thoughtEl.classList.toggle("is-open", isOpen);
+    }
+
+    const btn = thoughtEl.querySelector<HTMLElement>(".ag-disc-row")!;
+    const durStr = !st.isLive && st.payload?.duration_ms ? formatWorkedDuration(st.payload.duration_ms) : "";
+    const label = st.isLive ? "Thinking" : durStr ? `Thought for ${durStr}` : st.summary || "Thought";
+    const btnSig = `${st.isLive}|${label}`;
+    if (btn.dataset.sig !== btnSig) {
+      btn.dataset.sig = btnSig;
+      btn.innerHTML = `
+        ${shimmerLabel(label, st.isLive)}
+        ${st.isLive && st.itemId ? `<span class="ag-dur" id="ag-live-dur-${escapeHtml(st.itemId)}"></span>` : ""}
+        ${icons.chevronRight(11)}`;
+    }
+
+    const body = thoughtEl.querySelector<HTMLElement>("[data-thought-body]")!;
+    body.classList.toggle("is-live-scroll", st.isLive);
+    const slotKey = `${key}:reasoning`;
+
+    if (st.isLive) {
+      activeStreamKeys.add(slotKey);
+      this.streamEngine.setTarget(slotKey, combined, (visible) => {
+        patchStreamingMarkdown(body, visible, true);
+        body.scrollTop = body.scrollHeight;
+        if (this.stickyBottom && !compactInline) this.scrollToBottom(false);
+      });
+    } else {
+      this.streamEngine.flushAndRemove(slotKey);
+      if (body.dataset.finalRendered !== combined) {
+        body.dataset.finalRendered = combined;
+        if (combined) {
+          patchStreamingMarkdown(body, combined, false);
+        } else {
+          body.innerHTML = `<span style="color:var(--ag-text-muted)">No reasoning summary emitted.</span>`;
+        }
+      }
+    }
+  }
+
+  private patchNativeGroupElement(
+    el: HTMLElement,
+    grp: Extract<WorkSubBlock, { type: "activity_group" }>,
+    activeStreamKeys: Set<string>
+  ): void {
+    const accKey = grp.key;
+    const defaultOpen = grp.hasLive;
+    const isOpen = this.userToggledKeys.has(accKey) ? (this.openMap.get(accKey) ?? defaultOpen) : defaultOpen;
+
+    let wrap = el.querySelector<HTMLElement>("[data-acc-container]");
+    if (!wrap) {
+      el.innerHTML = `
+        <div class="${isOpen ? "is-open" : ""}" data-acc-container="1">
+          <button type="button" class="ag-disc-row" data-toggle-acc="${escapeHtml(accKey)}"></button>
+          <div class="ag-accordion-body">
+            <div class="ag-accordion-inner">
+              <div class="ag-indent-2" data-grp-rows="1"></div>
+            </div>
+          </div>
+        </div>`;
+      wrap = el.querySelector<HTMLElement>("[data-acc-container]")!;
+    } else {
+      wrap.classList.toggle("is-open", isOpen);
+    }
+
+    const btn = wrap.querySelector<HTMLElement>(".ag-disc-row")!;
+    const label = summarizeNativeGroup(grp.steps, grp.hasLive);
+    const btnSig = `${grp.hasLive}|${label}`;
+    if (btn.dataset.sig !== btnSig) {
+      btn.dataset.sig = btnSig;
+      btn.innerHTML = `
+        ${grp.hasLive ? icons.spinner(12) : ""}
+        ${shimmerLabel(label, grp.hasLive)}
+        ${icons.chevronRight(11)}`;
+    }
+
+    const rowsHost = wrap.querySelector<HTMLElement>("[data-grp-rows]")!;
+    const existingRows = new Map<string, HTMLElement>();
+    for (const ch of Array.from(rowsHost.children) as HTMLElement[]) {
+      if (ch.dataset.stepKey) existingRows.set(ch.dataset.stepKey, ch);
+    }
+    const kept = new Set<string>();
+    for (let i = 0; i < grp.steps.length; i++) {
+      const st = grp.steps[i];
+      kept.add(st.key);
+      let row = existingRows.get(st.key);
+      if (!row) {
+        row = document.createElement("div");
+        row.dataset.stepKey = st.key;
+      }
+      this.patchNativeToolRow(row, st, activeStreamKeys);
+      if (rowsHost.children[i] !== row) rowsHost.insertBefore(row, rowsHost.children[i] || null);
+    }
+    for (const ch of Array.from(rowsHost.children) as HTMLElement[]) {
+      if (!ch.dataset.stepKey || !kept.has(ch.dataset.stepKey)) ch.remove();
+    }
+  }
+
+  private patchNativeToolRow(el: HTMLElement, st: UnifiedStep, activeStreamKeys: Set<string>): void {
+    const key = st.key;
+
+    // 1. Command / Read / Search / List (matches Screenshot 5 & 6: "Analyzed [TS] stream_engine.ts #L1-20")
+    if (st.kind === "command") {
+      const p = st.payload || {};
+      const exitCode = p.exit_code;
+      const isErr = !st.isLive && ((exitCode !== null && exitCode !== undefined && exitCode !== 0) || st.status === "failed");
+      const disp = formatNativeCommandDisplay(st);
+      const verb = disp.verb;
+      const target = disp.target;
+      const fileBadge = disp.fileBadgePath ? fileTypeIcon(disp.fileBadgePath) : "";
+      const defaultOpen = st.isLive && disp.kind === "shell";
+      const isOpen = this.userToggledKeys.has(key) ? (this.openMap.get(key) ?? defaultOpen) : defaultOpen;
+
+      let stepEl = el.querySelector<HTMLElement>(".ag-tool-step");
+      if (!stepEl) {
+        el.innerHTML = `
+          <div class="ag-tool-step ${isOpen ? "is-open" : ""}" data-acc-container="1">
+            <button type="button" class="ag-tool-row" data-toggle-acc="${escapeHtml(key)}"></button>
+            <div class="ag-accordion-body">
+              <div class="ag-accordion-inner">
+                <div class="ag-tool-detail">
+                  <div class="ag-term-card">
+                    <div class="ag-term-head">
+                      <span class="ag-term-cwd" data-term-cwd="1"></span>
+                      <span class="ag-term-cmd-body" data-term-cmd="1"></span>
+                    </div>
+                    <button type="button" class="ag-code-copy ag-term-copy" data-copy-code="1" title="Copy output">${icons.copy(12)}<span>Copy</span></button>
+                    <pre class="ag-term-pre" data-term-pre="1"></pre>
+                    <div class="ag-term-foot" data-term-foot="1" style="display:none"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>`;
+        stepEl = el.querySelector<HTMLElement>(".ag-tool-step")!;
+      } else {
+        stepEl.classList.toggle("is-open", isOpen);
+      }
+
+      const rowBtn = stepEl.querySelector<HTMLElement>(".ag-tool-row")!;
+      const showRowChevron = disp.kind === "shell";
+      const exitSuffix = isErr && disp.kind === "shell" && exitCode != null ? ` · Exited with code ${exitCode}` : "";
+      const rowSig = `${st.isLive}|${exitSuffix}|${showRowChevron}|${verb}|${target}`;
+      if (rowBtn.dataset.sig !== rowSig) {
+        rowBtn.dataset.sig = rowSig;
+        rowBtn.innerHTML = `
+          ${st.isLive ? icons.spinner(12) : ""}
+          ${shimmerLabel(verb, st.isLive, "ag-tool-verb")}
+          ${fileBadge}
+          ${target ? `<span class="ag-tool-target" title="${escapeHtml(disp.cleanCmd || target)}">${escapeHtml(target)}${exitSuffix ? `<span class="ag-tool-verb">${escapeHtml(exitSuffix)}</span>` : ""}</span>` : ""}
+          ${showRowChevron ? icons.chevronRight(11) : ""}
+          ${st.isLive && st.itemId ? `<span class="ag-tool-meta-right"><span class="ag-dur" id="ag-live-dur-${escapeHtml(st.itemId)}"></span></span>` : ""}`;
+      }
+
+      const cwdEl = stepEl.querySelector<HTMLElement>("[data-term-cwd]")!;
+      const cwdName = basename(String(p.cwd || this.run?.cwd || ""));
+      const cwdPrefix = cwdName ? `...\\${cwdName} $ ` : "$ ";
+      if (cwdEl.textContent !== cwdPrefix) {
+        cwdEl.textContent = cwdPrefix;
+      }
+
+      const cmdEl = stepEl.querySelector<HTMLElement>("[data-term-cmd]")!;
+      const rawCmdText = disp.cleanCmd || String(p.command || "");
+      if (cmdEl.dataset.rawCmd !== rawCmdText) {
+        cmdEl.dataset.rawCmd = rawCmdText;
+        cmdEl.innerHTML = highlightShellCommand(rawCmdText);
+        cmdEl.title = rawCmdText;
+      }
+
+      const preEl = stepEl.querySelector<HTMLElement>("[data-term-pre]")!;
+      if (st.eventId) preEl.id = `ag-ev-pre-${st.eventId}`;
+      const outText = String(p.output || "");
+      const slotKey = `${key}:cmd`;
+      if (st.isLive) {
+        activeStreamKeys.add(slotKey);
+        this.streamEngine.setTarget(slotKey, outText, (visible) => {
+          preEl.textContent = visible || "Running…";
+          preEl.scrollTop = preEl.scrollHeight;
+        });
+      } else {
+        this.streamEngine.flushAndRemove(slotKey);
+        if (preEl.dataset.finalDone !== "1") {
+          preEl.dataset.finalDone = "1";
+          preEl.textContent = outText || "(no output)";
+        }
+      }
+
+      const footEl = stepEl.querySelector<HTMLElement>("[data-term-foot]")!;
+      if (!st.isLive && p.output_truncated && st.eventId) {
+        footEl.style.display = "flex";
+        if (!footEl.dataset.bound) {
+          footEl.dataset.bound = "1";
+          footEl.innerHTML = `<span>Truncated (${p.output_total_chars} chars)</span><button type="button" class="ag-mini-btn" data-load-full-event="${escapeHtml(st.eventId)}">Load full</button>`;
+        }
+      } else {
+        footEl.style.display = "none";
+      }
+      return;
+    }
+
+    // 2. File Change with Color File-Type Icon, Lazy Diff & Native Side-Pane Open
+    if (st.kind === "file_change") {
+      const changes: any[] = Array.isArray(st.payload?.changes) ? st.payload.changes : [];
+      const totalAdd = changes.reduce((acc, c) => acc + Number(c.added || 0), 0);
+      const totalDel = changes.reduce((acc, c) => acc + Number(c.removed || 0), 0);
+      const firstPath = changes[0]?.path || "";
+      const { verb, target } = splitVerbTarget(st.summary || "Edited files");
+      const defaultOpen = false;
+      const isOpen = this.userToggledKeys.has(key) ? (this.openMap.get(key) ?? defaultOpen) : defaultOpen;
+
+      const sig = `${st.isLive}|${st.summary}|${changes.map((c) => `${c.path}:${c.added}:${c.removed}`).join(",")}`;
+      if (el.dataset.fcSig === sig) {
+        el.querySelector(".ag-tool-step")?.classList.toggle("is-open", isOpen);
+        return;
+      }
+      el.dataset.fcSig = sig;
+
+      const fileRows = changes
+        .map((ch, idx) => {
+          const fp = String(ch.path || "");
+          const diffDomId = `ag-diff-${(st.eventId || st.itemId || "fc").replace(/[^a-zA-Z0-9_-]/g, "")}-${idx}`;
+          return `
+            <div>
+              <div class="ag-file-row">
+                <button type="button" class="ag-file-row-btn"
+                        data-toggle-diff="${escapeHtml(fp)}"
+                        data-stage-id="${escapeHtml(st.stageId)}"
+                        data-round="${st.round}"
+                        data-diff-target="${diffDomId}">
+                  ${fileTypeIcon(fp)}
+                  <span class="ag-file-path" title="${escapeHtml(fp)}">${escapeHtml(fp)}</span>
+                  <span class="ag-diff-stat-add">+${Number(ch.added || 0)}</span>
+                  <span class="ag-diff-stat-del">-${Number(ch.removed || 0)}</span>
+                </button>
+                <button type="button" class="ag-mini-btn" data-open-file="${escapeHtml(fp)}" title="Open in Antigravity side pane">
+                  ${icons.external(11)}<span>Open</span>
+                </button>
+              </div>
+              <div class="ag-diff-container" id="${diffDomId}" style="display:none;"></div>
+            </div>`;
+        })
+        .join("");
+
+      el.innerHTML = `
+        <div class="ag-tool-step ${isOpen ? "is-open" : ""}" data-acc-container="1">
+          <button type="button" class="ag-tool-row" data-toggle-acc="${escapeHtml(key)}">
+            ${st.isLive ? icons.spinner(13) : ""}
+            ${shimmerLabel(verb, st.isLive, "ag-tool-verb")}
+            ${firstPath ? fileTypeIcon(firstPath) : ""}
+            ${target ? `<span class="ag-tool-target">${escapeHtml(target)}</span>` : ""}
+            ${icons.chevronRight(12)}
+            <span class="ag-tool-meta-right">
+              ${totalAdd || totalDel ? `<span class="ag-diff-stat-add">+${totalAdd}</span><span class="ag-diff-stat-del">-${totalDel}</span>` : ""}
+            </span>
+          </button>
+          <div class="ag-accordion-body">
+            <div class="ag-accordion-inner">
+              <div class="ag-tool-detail">
+                <div class="ag-files-card">${fileRows || `<div class="ag-diff-empty">Applying patch…</div>`}</div>
+              </div>
+            </div>
+          </div>
+        </div>`;
+      return;
+    }
+
+    // 3. Generic Tool Step
+    const { verb, target } = splitVerbTarget(st.summary || st.kind);
+    const sig = `${st.isLive}|${st.kind}|${st.summary}`;
+    if (el.dataset.genSig === sig) return;
+    el.dataset.genSig = sig;
+    const isOpen = this.openMap.get(key) ?? false;
+    const detail = st.kind === "plan" ? String(st.payload?.text || "") : JSON.stringify(st.payload || {}, null, 2);
+    el.innerHTML = `
+      <div class="ag-tool-step ${isOpen ? "is-open" : ""}" data-acc-container="1">
+        <button type="button" class="ag-tool-row" data-toggle-acc="${escapeHtml(key)}">
+          ${st.isLive ? icons.spinner(12) : ""}
+          ${shimmerLabel(verb, st.isLive, "ag-tool-verb")}
+          ${target ? `<span class="ag-tool-target">${escapeHtml(target)}</span>` : ""}
+        </button>
+        <div class="ag-accordion-body">
+          <div class="ag-accordion-inner">
+            <div class="ag-tool-detail">
+              <div class="ag-term-card"><pre class="ag-term-pre">${escapeHtml(detail)}</pre></div>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  private patchAssistantMessage(
+    el: HTMLElement,
+    st: UnifiedStep,
+    activeStreamKeys: Set<string>,
+    compactInline: boolean,
+    showFooterActions: boolean
+  ): void {
+    const text = String(st.payload?.text || "");
+    let turnEl = el.querySelector<HTMLElement>(".ag-assistant-turn");
+    if (!turnEl) {
+      el.innerHTML = `
+        <div class="ag-assistant-turn">
+          <div class="ag-assistant-msg" data-msg-body="1"></div>
+          <div class="ag-msg-actions" data-msg-actions="1" style="display:none"></div>
+        </div>`;
+      turnEl = el.querySelector<HTMLElement>(".ag-assistant-turn")!;
+    }
+    turnEl.dataset.rawText = text;
+    const body = turnEl.querySelector<HTMLElement>("[data-msg-body]")!;
+    const actions = turnEl.querySelector<HTMLElement>("[data-msg-actions]")!;
+    const slotKey = `${st.key}:message`;
+
+    if (st.isLive) {
+      actions.style.display = "none";
+      activeStreamKeys.add(slotKey);
+      this.streamEngine.setTarget(slotKey, text, (visible) => {
+        patchStreamingMarkdown(body, visible, true);
+        if (this.stickyBottom && !compactInline) this.scrollToBottom(false);
+      });
+    } else {
+      this.streamEngine.flushAndRemove(slotKey);
+      if (body.dataset.finalRendered !== text) {
+        body.dataset.finalRendered = text;
+        patchStreamingMarkdown(body, text, false);
+      }
+      if (!compactInline && showFooterActions) {
+        actions.style.display = "flex";
+        const rel = formatRelativeTime(st.tsMs, this.serverOffsetMs);
+        const actSig = `${rel}`;
+        if (actions.dataset.sig !== actSig) {
+          actions.dataset.sig = actSig;
+          actions.innerHTML = `
+            <button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy response">${icons.copy(16)}</button>
+            ${rel ? `<span class="ag-msg-time">${escapeHtml(rel)}</span>` : ""}`;
+        }
+      } else {
+        actions.style.display = "none";
+      }
+    }
+  }
+
+  private renderReceiptHtml(st: UnifiedStep, hasWarn: boolean): string {
+    const r = st.payload || {};
+    const files: any[] = r.files_touched || [];
+    const failedCmds: any[] = r.failed_commands || [];
+    const clues: any[] = r.suspicious_clues || [];
+    const isOpen = this.openMap.get(st.key) ?? hasWarn;
+
+    const filesHtml = files
+      .map((f) => {
+        const sz = f.size_bytes != null ? `${f.size_bytes} B` : "n/a";
+        const flag = f.anomaly ? `<span class="ag-exit-badge">${escapeHtml(f.anomaly)}</span>` : "";
+        return `<div style="display:flex;align-items:center;gap:6px;font-family:var(--ag-font-mono);font-size:11.5px;">
+          ${fileTypeIcon(String(f.path || ""))}
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.path)}</span>
+          <span style="color:var(--ag-text-muted)">${sz}</span>${flag}
+        </div>`;
+      })
+      .join("");
+
+    const cluesHtml = clues
+      .slice(0, 8)
+      .map(
+        (cl) => `
+        <div class="ag-clue-row">
+          <span class="ag-clue-tag">${escapeHtml(cl.keyword)}</span>
+          <span>${escapeHtml(cl.snippet)}</span>
+          <span class="ag-dur" style="margin-left:auto">${escapeHtml(cl.event_id)}</span>
+        </div>`
+      )
+      .join("");
+
+    const label = hasWarn
+      ? `Verification · ${failedCmds.length} failed, ${clues.length} clues`
+      : `Verified · ${files.length} files, ${r.commands_total || 0} cmds`;
+
+    return `
+      <div class="${isOpen ? "is-open" : ""}" data-acc-container="1">
+        <button type="button" class="ag-disc-row" data-toggle-acc="${escapeHtml(st.key)}" style="${hasWarn ? "color:var(--ag-warn)" : ""}">
+          ${hasWarn ? icons.alert(13) : ""}
+          <span class="ag-disc-label">${escapeHtml(label)}</span>
+          ${icons.chevronRight(11)}
+        </button>
+        <div class="ag-accordion-body">
+          <div class="ag-accordion-inner">
+            <div class="ag-receipt-body">
+              ${filesHtml ? `<div><div class="ag-receipt-section-title">Verified Files on Disk</div>${filesHtml}</div>` : ""}
+              ${
+                failedCmds.length > 0
+                  ? `<div><div class="ag-receipt-section-title" style="color:var(--ag-err)">Non-Zero Exit Commands</div>${failedCmds
+                      .map(
+                        (fc) =>
+                          `<div style="font-family:var(--ag-font-mono);font-size:11.5px;color:var(--ag-err)">[${escapeHtml(fc.event_id)}] exit ${fc.exit_code}: ${escapeHtml(fc.command)}</div>`
+                      )
+                      .join("")}</div>`
+                  : ""
+              }
+              ${cluesHtml ? `<div><div class="ag-receipt-section-title">Auto-Scanned Clues</div>${cluesHtml}</div>` : ""}
+              ${!filesHtml && failedCmds.length === 0 && !cluesHtml ? `<div style="color:var(--ag-text-muted)">Turn verified cleanly with no anomalies.</div>` : ""}
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  private renderBannerHtml(st: UnifiedStep): string {
+    const msg = String(st.payload?.message || st.summary);
+    return `
+      <div class="ag-banner error">
+        ${icons.alert(13)}
+        <span>${escapeHtml(msg)}</span>
+      </div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1:1 Native Antigravity Composer Patcher & Actions
+  // ---------------------------------------------------------------------------
+
+  private patchComposer(): void {
+    const input = document.getElementById("ag-composer-input") as HTMLTextAreaElement | null;
+    const stopBtn = document.getElementById("ag-stop-btn") as HTMLButtonElement | null;
+    const sendBtn = document.getElementById("ag-send-btn") as HTMLButtonElement | null;
+    const modelLabel = document.getElementById("ag-composer-model-label");
+    const targetPill = document.getElementById("ag-target-pill");
+    const sandboxText = document.getElementById("ag-sandbox-text");
+    const sandboxLabel = document.getElementById("ag-sandbox-label");
+    const ctxRing = document.getElementById("ag-ctx-ring");
+    if (!input || !stopBtn || !sendBtn || !modelLabel || !sandboxText || !ctxRing) return;
+
+    const isRunning = this.run?.status === "running";
+    const hasText = input.value.trim().length > 0;
+    stopBtn.style.display = isRunning ? "inline-flex" : "none";
+    sendBtn.style.display = !isRunning || hasText ? "inline-flex" : "none";
+
+    const activeModelId = this.getEffectiveModelId();
+    const shortModel = formatShortModelLabel(activeModelId, this.codexModels);
+    const activeEffort = this.getEffectiveEffort(activeModelId);
+    if (isRunning) {
+      input.placeholder = "Steer Codex mid-turn…";
+    } else {
+      input.placeholder = this.run && !this.forceEmptyNewChat ? "Reply to Codex…" : "Ask Codex anything…";
+    }
+    if (modelLabel.textContent !== shortModel) modelLabel.textContent = shortModel;
+
+    const modelIco = document.getElementById("ag-composer-model-ico");
+    const nextModelIco = this.modelIcon(activeModelId, 14);
+    if (modelIco && modelIco.dataset.sig !== nextModelIco) {
+      modelIco.dataset.sig = nextModelIco;
+      modelIco.innerHTML = nextModelIco;
+    }
+
+    if (targetPill) {
+      targetPill.setAttribute("aria-label", `Select model, current: ${shortModel}`);
+    }
+    const effortEl = document.getElementById("ag-composer-effort");
+    if (effortEl) {
+      const effText = formatEffortLabel(activeEffort);
+      if (effortEl.textContent !== effText) effortEl.textContent = effText;
+    }
+
+    const perm = this.getEffectivePerm();
+    if (sandboxText.textContent !== perm.label) sandboxText.textContent = perm.label;
+    const sandboxIco = document.getElementById("ag-sandbox-ico");
+    const nextPermIco = perm.icon(14);
+    if (sandboxIco && sandboxIco.dataset.sig !== perm.key) {
+      sandboxIco.dataset.sig = perm.key;
+      sandboxIco.innerHTML = nextPermIco;
+    }
+    if (sandboxLabel) sandboxLabel.setAttribute("aria-label", `Agent permissions, current: ${perm.label}`);
+
+    // Context Window Circular Progress Ring (native r=6 ring)
+    const used = Number(this.run?.token_usage?.total_tokens || 0);
+    const win = Number(this.run?.token_usage?.context_window || 200000);
+    const ratio = used > 0 && win > 0 ? Math.min(1, used / win) : 0;
+    const ringSig = `${Math.round(ratio * 100)}|${used}`;
+    if (ctxRing.dataset.sig !== ringSig) {
+      ctxRing.dataset.sig = ringSig;
+      ctxRing.innerHTML = icons.progressRing(ratio, 14);
+    }
+
+    sendBtn.disabled = input.value.trim().length === 0;
+    this.renderPopover();
+  }
+
+  private showToast(msg: string): void {
+    const el = document.getElementById("ag-toast");
+    if (!el) return;
+    el.textContent = msg;
+    if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
+    this.toastTimer = window.setTimeout(() => {
+      el.textContent = "";
+    }, 2800);
+  }
+
+  private async handleComposerSubmit(): Promise<void> {
+    const input = document.getElementById("ag-composer-input") as HTMLTextAreaElement | null;
+    if (!input) return;
+    const text = input.value.trim();
+    if (!text) return;
+
+    input.value = "";
+    input.style.height = "40px";
+    const sendBtn = document.getElementById("ag-send-btn") as HTMLButtonElement | null;
+    if (sendBtn) sendBtn.disabled = true;
+
+    if (this.run?.status === "running") {
+      this.showToast("Injecting live steer…");
+      try {
+        const res = await this.app.callServerTool({
+          name: "forge_app_user_action",
+          arguments: { run_id: this.run.run_id, action: "steer", message: text },
+        });
+        const sc = extractStructured(res);
+        this.showToast(sc?.ok ? "Steer injected" : sc?.error || "Steer failed");
+        await this.pollNow(false, 0);
+      } catch (err) {
+        this.showToast(`Steer error: ${String(err)}`);
+      }
+      return;
+    }
+
+    this.stickyBottom = true;
+    const action = this.forceEmptyNewChat || !this.run ? "new_chat" : "chat";
+    const perm = this.getEffectivePerm();
+    const activeModelId = this.getEffectiveModelId();
+    const activeEffort = this.getEffectiveEffort(activeModelId);
+    this.showToast(action === "new_chat" ? "Starting Codex thread…" : "Sending to Codex…");
+    try {
+      const res = await this.app.callServerTool({
+        name: "forge_app_user_action",
+        arguments: {
+          run_id: action === "new_chat" ? "" : this.run?.run_id || "",
+          action,
+          message: text,
+          ...(activeModelId ? { model: activeModelId } : {}),
+          ...(activeEffort ? { reasoning_effort: activeEffort } : {}),
+          sandbox: perm.sandbox,
+          approval_policy: perm.approvalPolicy,
+        },
+      });
+      const sc = extractStructured(res);
+      if (sc?.ok && sc?.run_id) {
+        this.forceEmptyNewChat = false;
+        if (sc.run_id !== this.activeRunId) this.switchRun(sc.run_id, true);
+        else await this.pollNow(true, 0);
+        this.showToast("");
+      } else {
+        this.showToast(sc?.error || "Send failed");
+      }
+    } catch (err) {
+      this.showToast(`Error: ${String(err)}`);
+    }
+  }
+
+  private async handleInterrupt(): Promise<void> {
+    if (!this.run) return;
+    this.showToast("Stopping…");
+    try {
+      const res = await this.app.callServerTool({
+        name: "forge_app_user_action",
+        arguments: { run_id: this.run.run_id, action: "interrupt", message: "User clicked stop" },
+      });
+      const sc = extractStructured(res);
+      this.showToast(sc?.ok ? "Interrupted" : sc?.error || "Stop failed");
+      await this.pollNow(false, 0);
+    } catch (err) {
+      this.showToast(`Stop error: ${String(err)}`);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lazy Diff, Full Event Output & Native Antigravity File Open
+  // ---------------------------------------------------------------------------
+
+  private async toggleFileDiff(filePath: string, stageId: string, round: number, containerId: string): Promise<void> {
+    const container = document.getElementById(containerId);
+    if (!container || !this.run) return;
+    const currentlyOpen = this.diffOpenMap.get(containerId) ?? false;
+    if (currentlyOpen) {
+      this.diffOpenMap.set(containerId, false);
+      container.style.display = "none";
+      return;
+    }
+    this.diffOpenMap.set(containerId, true);
+    container.style.display = "block";
+
+    const cacheKey = `${this.run.run_id}|${stageId}|${round}|${filePath}`;
+    if (this.diffCache.has(cacheKey)) {
+      container.innerHTML = renderUnifiedDiff(this.diffCache.get(cacheKey) || "");
+      return;
+    }
+
+    container.innerHTML = `<div class="ag-diff-empty">Loading diff…</div>`;
+    try {
+      const res = await this.app.callServerTool({
+        name: "forge_app_read_diff",
+        arguments: { run_id: this.run.run_id, stage_id: stageId, round, file_path: filePath },
+      });
+      const sc = extractStructured(res);
+      const diffText = String(sc?.diff || "");
+      this.diffCache.set(cacheKey, diffText);
+      container.innerHTML = renderUnifiedDiff(diffText);
+    } catch (err) {
+      container.innerHTML = `<div class="ag-diff-empty">Failed to load diff: ${escapeHtml(String(err))}</div>`;
+    }
+  }
+
+  private async loadFullEventOutput(eventId: string, btn: HTMLElement): Promise<void> {
+    if (!this.run) return;
+    btn.textContent = "Loading…";
+    try {
+      const res = await this.app.callServerTool({
+        name: "forge_app_read_event",
+        arguments: { run_id: this.run.run_id, event_id: eventId, offset: 0, limit: 64000 },
+      });
+      const sc = extractStructured(res);
+      const pre = document.getElementById(`ag-ev-pre-${eventId}`);
+      if (pre && typeof sc?.content === "string") pre.textContent = sc.content;
+      btn.closest(".ag-term-foot")?.remove();
+    } catch {
+      btn.textContent = "Retry";
+    }
+  }
+
+  private async openFileInAntigravity(filePath: string): Promise<void> {
+    if (!this.run || !filePath) return;
+    await this.openUriInAntigravity(toFileUri(this.run.cwd, filePath));
+  }
+
+  private async openUriInAntigravity(uri: string): Promise<void> {
+    try {
+      const res = await this.app.request(
+        { method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri } } as any,
+        z.object({ isError: z.boolean().optional() }).passthrough()
+      );
+      if (res?.isError) this.showToast(`Cannot open ${basename(uri)} in this view`);
+    } catch {
+      this.showToast(`File: ${basename(uri)}`);
+    }
+  }
+
+  private scrollToBottom(smooth: boolean): void {
+    const scrollEl = document.getElementById("ag-scroll");
+    if (!scrollEl) return;
+    scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+  }
+}
+
+// Boot
+document.documentElement.style.setProperty("--ag-dpr", String(window.devicePixelRatio || 1));
+const mountEl = document.getElementById("app");
+if (mountEl) {
+  const instance = new CodexForgeApp(mountEl);
+  void instance.start();
+}

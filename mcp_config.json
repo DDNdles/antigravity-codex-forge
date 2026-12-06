@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "forge": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/server/run_server.py",
+        "--data-dir",
+        "${PLUGIN_DATA}",
+        "--ui-html",
+        "${PLUGIN_ROOT}/ui/dist/app.html"
+      ]
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "codex-forge",
+  "displayName": "Codex Forge",
+  "version": "0.1.0",
+  "description": "Use local Codex as a native Antigravity subagent with 1:1 live streaming UI, persistent threads, mid-turn steer, and diff inspection — plus an optional multi-stage 9.5/10 review preset.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Delegate this coding task to the Codex subagent via codex-forge",
+    "Open the Codex Forge live subagent panel to inspect or chat with Codex",
+    "Run codex-forge in review_preset mode (multi-stage 9.5/10 deduction gating) for this feature"
+  ]
+}

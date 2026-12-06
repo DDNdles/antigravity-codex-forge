@@ -1,0 +1,170 @@
+export interface Deduction {
+  points: number;
+  location?: string;
+  reason: string;
+}
+
+export interface ReviewEntry {
+  round: number;
+  score: number;
+  target_score: number;
+  verdict: "pass" | "revise" | string;
+  deductions: Deduction[];
+  note?: string;
+  best_git_ref?: string | null;
+  timestamp?: string;
+  ts_ms?: number;
+}
+
+export interface StageMeta {
+  stage_id: string;
+  title: string;
+  acceptance_criteria?: string;
+  status: "pending" | "running" | "awaiting_review" | "passed" | "user_approved" | string;
+  current_round: number;
+  best_score: number | null;
+  latest_score: number | null;
+  best_git_ref?: string | null;
+  reviews: ReviewEntry[];
+}
+
+export interface TokenUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_input_tokens?: number;
+  reasoning_tokens?: number;
+  total_tokens?: number;
+  context_window?: number | null;
+}
+
+export interface PlanStep {
+  step: string;
+  status: string;
+}
+
+export interface CodexReasoningEffortOption {
+  effort: string;
+  description?: string;
+}
+
+export interface CodexRegisteredModel {
+  id: string;
+  display_name: string;
+  provider_tag?: string;
+  family?: "openai" | "other" | string;
+  description?: string;
+  is_default?: boolean;
+  default_reasoning_effort?: string;
+  supported_reasoning_efforts: CodexReasoningEffortOption[];
+}
+
+export interface CodexDefaults {
+  model: string;
+  reasoning_effort: string;
+  sandbox: string;
+  approval_policy: string;
+  model_provider?: string;
+  source?: string;
+}
+
+export interface RunMeta {
+  run_id: string;
+  mode?: "subagent" | "review_preset" | string;
+  title: string;
+  cwd: string;
+  goal: string;
+  target_score: number;
+  sandbox: string;
+  approval_policy?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  git_snapshot?: boolean;
+  thread_id?: string | null;
+  status: "created" | "running" | "awaiting_review" | "completed" | "interrupted" | "failed" | string;
+  active_stage_id?: string | null;
+  active_round: number;
+  active_turn_id?: string | null;
+  active_focus: string;
+  turn_started_at_ms?: number | null;
+  plan_steps?: PlanStep[];
+  token_usage?: TokenUsage;
+  stages: StageMeta[];
+  created_at?: string;
+  updated_at?: string;
+  updated_at_ms?: number;
+}
+
+export interface RunSummary {
+  run_id: string;
+  title: string;
+  cwd: string;
+  status: string;
+  active_stage_id?: string | null;
+  active_round: number;
+  active_focus: string;
+  target_score: number;
+  stages_total: number;
+  stages_done: number;
+  latest_score: number | null;
+  thread_id?: string | null;
+  updated_at?: string;
+  updated_at_ms?: number;
+}
+
+export interface TraceEvent {
+  seq: number;
+  event_id: string;
+  ts_ms: number;
+  stage_id?: string | null;
+  round: number;
+  turn_id?: string | null;
+  item_id?: string | null;
+  kind:
+    | "stage_prompt"
+    | "reasoning"
+    | "command"
+    | "file_change"
+    | "mcp_tool"
+    | "web_search"
+    | "plan"
+    | "compaction"
+    | "message"
+    | "steer"
+    | "interrupt"
+    | "approval"
+    | "error"
+    | "receipt"
+    | "review"
+    | "user_approve"
+    | string;
+  status: string;
+  summary: string;
+  payload: Record<string, any>;
+}
+
+export interface LiveItem {
+  item_id: string;
+  stage_id?: string | null;
+  round: number;
+  turn_id?: string | null;
+  kind: string;
+  status: string;
+  summary: string;
+  started_at_ms: number;
+  updated_at_ms: number;
+  payload: Record<string, any>;
+}
+
+export interface AppStatePayload {
+  has_run: boolean;
+  run: RunMeta | null;
+  events: TraceEvent[];
+  live_items: LiveItem[];
+  latest_seq: number;
+  stream_seq: number;
+  runs?: RunSummary[] | null;
+  codex_models?: CodexRegisteredModel[] | null;
+  codex_defaults?: CodexDefaults | null;
+  server_time_ms: number;
+  view_mode?: "inline" | "panel";
+}

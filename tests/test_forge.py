@@ -1,0 +1,466 @@
+"""Comprehensive automated unit & protocol tests for Codex Forge."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from server.run_manager import RunManager
+from server.run_server import APP_MIME, APP_URI, CodexForgeMcpServer
+from server.trace_store import TraceStore
+
+
+class FakeCodexClient:
+    """In-process deterministic mock of CodexAppServerClient for testing streaming,
+    persistent thread_id reuse, long-running wait continuation, steer, and interrupt."""
+
+    def __init__(self, turn_delay_sec: float = 0.05) -> None:
+        self.turn_delay_sec = turn_delay_sec
+        self._cb: Optional[Callable[[str, dict[str, Any]], None]] = None
+        self.thread_starts: list[dict[str, Any]] = []
+        self.thread_resumes: list[dict[str, Any]] = []
+        self.turns_started: list[dict[str, Any]] = []
+        self.steers: list[dict[str, Any]] = []
+        self.interrupts: list[dict[str, Any]] = []
+        self._turn_seq = 0
+        self._cancel_event = threading.Event()
+        self.custom_turn_runner: Optional[Callable[[str, str, str], None]] = None
+
+    def set_notification_handler(self, cb: Callable[[str, dict[str, Any]], None]) -> None:
+        self._cb = cb
+
+    def emit(self, method: str, params: dict[str, Any]) -> None:
+        if self._cb:
+            self._cb(method, params)
+
+    def thread_start(self, cwd: str, sandbox: str = "workspace-write", model: Optional[str] = None, **kwargs: Any) -> dict[str, Any]:
+        self.thread_starts.append({"cwd": cwd, "sandbox": sandbox, "model": model, **kwargs})
+        tid = f"thread-mock-{len(self.thread_starts)}"
+        return {"thread_id": tid, "model": model or "gpt-5.4-codex", "reasoning_effort": "high"}
+
+    def thread_resume(self, thread_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.thread_resumes.append({"thread_id": thread_id, **kwargs})
+        return {"thread_id": thread_id, "resumed": True}
+
+    def turn_start(self, thread_id: str, text: str, cwd: Optional[str] = None, **kwargs: Any) -> dict[str, Any]:
+        self._turn_seq += 1
+        turn_id = f"turn-{self._turn_seq}"
+        self.turns_started.append({"thread_id": thread_id, "turn_id": turn_id, "text": text, "cwd": cwd, **kwargs})
+        self._cancel_event.clear()
+
+        def _run() -> None:
+            if self.custom_turn_runner:
+                self.custom_turn_runner(thread_id, turn_id, text)
+                return
+            self._default_scripted_turn(thread_id, turn_id, text, cwd or "")
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        return {"turn_id": turn_id, "turn": {"id": turn_id, "status": "inProgress"}}
+
+    def _default_scripted_turn(self, thread_id: str, turn_id: str, text: str, cwd: str) -> None:
+        now = int(time.time() * 1000)
+        self.emit("turn/started", {"threadId": thread_id, "turn": {"id": turn_id, "status": "inProgress"}})
+
+        # 1. Reasoning stream
+        self.emit("item/started", {"threadId": thread_id, "turnId": turn_id, "startedAtMs": now, "item": {"type": "reasoning", "id": f"r-{turn_id}", "summary": [], "content": []}})
+        self.emit("item/reasoning/summaryTextDelta", {"threadId": thread_id, "turnId": turn_id, "itemId": f"r-{turn_id}", "summaryIndex": 0, "delta": "Inspecting workspace "})
+        self.emit("item/reasoning/summaryTextDelta", {"threadId": thread_id, "turnId": turn_id, "itemId": f"r-{turn_id}", "summaryIndex": 0, "delta": "and writing code."})
+        time.sleep(self.turn_delay_sec / 3)
+        self.emit("item/completed", {"threadId": thread_id, "turnId": turn_id, "completedAtMs": now + 300, "item": {"type": "reasoning", "id": f"r-{turn_id}", "summary": ["Inspecting workspace and writing code."], "content": []}})
+
+        # 2. Create real files on disk (one normal, one 0B empty on round 1)
+        if cwd:
+            ok_file = Path(cwd) / "app.py"
+            ok_file.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            empty_file = Path(cwd) / "empty.txt"
+            if self._turn_seq == 1:
+                empty_file.write_text("", encoding="utf-8")
+            else:
+                empty_file.write_text("filled\n", encoding="utf-8")
+
+        diff_app = (
+            "--- /dev/null\n"
+            "+++ b/app.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def add(a, b):\n"
+            "+    return a + b\n"
+        )
+        self.emit(
+            "item/completed",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "completedAtMs": now + 500,
+                "item": {
+                    "type": "fileChange",
+                    "id": f"fc-{turn_id}",
+                    "status": "completed",
+                    "changes": [
+                        {"path": "app.py", "kind": {"type": "add"}, "diff": diff_app},
+                        {"path": "empty.txt", "kind": {"type": "add"}, "diff": "--- /dev/null\n+++ b/empty.txt\n"},
+                    ],
+                },
+            },
+        )
+
+        # 3. Command execution (fail on round 1 with suspicious clue, pass cleanly on round 2)
+        cmd_id = f"cmd-{turn_id}"
+        self.emit("item/started", {"threadId": thread_id, "turnId": turn_id, "startedAtMs": now + 550, "item": {"type": "commandExecution", "id": cmd_id, "command": "pytest -q", "cwd": cwd, "commandActions": [{"type": "unknown", "command": "pytest -q"}], "status": "inProgress"}})
+        if self._turn_seq == 1:
+            out = "FAILED tests/test_app.py::test_edge - AssertionError\nUsing fallback placeholder handler\n"
+            exit_code = 1
+        else:
+            out = "3 passed, 0 failed, 0 errors in 0.12s\n"
+            exit_code = 0
+        self.emit("item/commandExecution/outputDelta", {"threadId": thread_id, "turnId": turn_id, "itemId": cmd_id, "delta": out})
+        time.sleep(self.turn_delay_sec / 3)
+        self.emit(
+            "item/completed",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "completedAtMs": now + 800,
+                "item": {
+                    "type": "commandExecution",
+                    "id": cmd_id,
+                    "command": "pytest -q",
+                    "cwd": cwd,
+                    "commandActions": [{"type": "unknown", "command": "pytest -q"}],
+                    "aggregatedOutput": out,
+                    "exitCode": exit_code,
+                    "durationMs": 250,
+                    "status": "completed" if exit_code == 0 else "failed",
+                },
+            },
+        )
+
+        # 4. Agent message stream
+        msg_id = f"msg-{turn_id}"
+        self.emit("item/started", {"threadId": thread_id, "turnId": turn_id, "startedAtMs": now + 850, "item": {"type": "agentMessage", "id": msg_id, "text": ""}})
+        self.emit("item/agentMessage/delta", {"threadId": thread_id, "turnId": turn_id, "itemId": msg_id, "delta": "Completed changes in `app.py`."})
+        time.sleep(self.turn_delay_sec / 3)
+        self.emit("item/completed", {"threadId": thread_id, "turnId": turn_id, "completedAtMs": now + 950, "item": {"type": "agentMessage", "id": msg_id, "text": "Completed changes in `app.py`."}})
+
+        self.emit(
+            "thread/tokenUsage/updated",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "tokenUsage": {"total": {"inputTokens": 1200, "outputTokens": 350, "totalTokens": 1550}},
+            },
+        )
+
+        status = "interrupted" if self._cancel_event.is_set() else "completed"
+        self.emit("turn/completed", {"threadId": thread_id, "turn": {"id": turn_id, "status": status, "durationMs": 950}})
+
+    def turn_steer(self, thread_id: str, expected_turn_id: str, text: str) -> dict[str, Any]:
+        self.steers.append({"thread_id": thread_id, "expected_turn_id": expected_turn_id, "text": text})
+        return {"turnId": expected_turn_id}
+
+    def turn_interrupt(self, thread_id: str, turn_id: str) -> dict[str, Any]:
+        self.interrupts.append({"thread_id": thread_id, "turn_id": turn_id})
+        self._cancel_event.set()
+        return {}
+
+    def close(self) -> None:
+        pass
+
+
+class CodexForgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="codex-forge-test-")
+        self.data_dir = Path(self.tmp.name) / "data"
+        self.work_dir = Path(self.tmp.name) / "workspace"
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.store = TraceStore(self.data_dir)
+        self.client = FakeCodexClient(turn_delay_sec=0.06)
+        self.manager = RunManager(self.store, client=self.client)
+
+    def tearDown(self) -> None:
+        self.manager.close()
+        self.tmp.cleanup()
+
+    def test_persistent_thread_receipt_search_and_10pt_review_flow(self) -> None:
+        run = self.manager.create_run(
+            title="Calculator Demo",
+            cwd=str(self.work_dir),
+            goal="Implement calculator with tests",
+            stages=[
+                {"stage_id": "stage-1", "title": "Core logic", "acceptance_criteria": "Tests pass, no empty files"},
+                {"stage_id": "stage-2", "title": "Polish & docs", "acceptance_criteria": "Clean README"},
+            ],
+            target_score=9.5,
+        )
+        run_id = run["run_id"]
+
+        # Round 1: fails pytest + has 0 B empty file + suspicious fallback/placeholder clue
+        res1 = self.manager.run_stage(run_id, "stage-1", "Implement add() and tests", wait_sec=10)
+        self.assertEqual(res1["status"], "completed")
+        self.assertEqual(res1["thread_id"], "thread-mock-1")
+        receipt1 = res1["receipt"]
+        self.assertIn("empty.txt", receipt1["empty_files"])
+        self.assertEqual(len(receipt1["failed_commands"]), 1)
+        self.assertEqual(receipt1["failed_commands"][0]["exit_code"], 1)
+        clue_kws = {c["keyword"] for c in receipt1["suspicious_clues"]}
+        self.assertTrue({"fallback", "placeholder", "assertionerror"} & clue_kws)
+
+        # On-demand search & read trace
+        search_res = self.store.search_trace(run_id, stage_id="stage-1", query="fallback", only_errors=True)
+        self.assertGreaterEqual(search_res["matched_count"], 1)
+        ev_id = search_res["matches"][0]["event_id"]
+        read_ev = self.store.read_trace(run_id, event_id=ev_id, offset=0, limit=500)
+        self.assertTrue(read_ev["found"])
+        self.assertIn("fallback", read_ev["content"])
+
+        read_diff = self.store.read_trace(run_id, file_path="app.py", stage_id="stage-1", round_num=1)
+        self.assertTrue(read_diff["found"])
+        self.assertIn("def add", read_diff["diff"])
+
+        # Gemini 10-point deduction review: 8.6 < 9.5 -> revise
+        rev1 = self.manager.record_review(
+            run_id,
+            "stage-1",
+            score=8.6,
+            deductions=[
+                {"points": 0.9, "location": "app.py", "reason": "pytest failed with AssertionError"},
+                {"points": 0.5, "location": "empty.txt", "reason": "0-byte empty file created"},
+            ],
+            verdict="revise",
+            note="Fix failing test and empty file.",
+        )
+        self.assertEqual(rev1["verdict"], "revise")
+        self.assertFalse(rev1["all_stages_done"])
+
+        # Round 2 on SAME stage-1 MUST reuse the exact same persistent thread_id!
+        res2 = self.manager.run_stage(run_id, "stage-1", "Fix deductions from Round 1", wait_sec=10)
+        self.assertEqual(res2["thread_id"], "thread-mock-1")
+        self.assertEqual(len(self.client.thread_starts), 1, "Must NEVER start a second thread for same run")
+        receipt2 = res2["receipt"]
+        self.assertEqual(receipt2["empty_files"], [])
+        self.assertEqual(receipt2["failed_commands"], [])
+        # Benign "0 failed, 0 errors" must NOT trigger false-positive error clues
+        self.assertEqual(receipt2["suspicious_clues"], [])
+
+        # Gemini passes Stage 1 with 9.7 >= 9.5 -> advances to stage-2
+        rev2 = self.manager.record_review(
+            run_id,
+            "stage-1",
+            score=9.7,
+            deductions=[{"points": 0.3, "location": "app.py", "reason": "Minor docstring polish"}],
+            verdict="pass",
+        )
+        self.assertEqual(rev2["verdict"], "pass")
+        self.assertEqual(rev2["next_stage_id"], "stage-2")
+
+        # Stage 2 MUST ALSO reuse the exact same thread_id!
+        res3 = self.manager.run_stage(run_id, "stage-2", "Write clean README", wait_sec=10)
+        self.assertEqual(res3["thread_id"], "thread-mock-1")
+        self.assertEqual(len(self.client.thread_starts), 1)
+
+        rev3 = self.manager.record_review(run_id, "stage-2", score=9.8, deductions=[], verdict="pass")
+        self.assertTrue(rev3["all_stages_done"])
+        self.assertEqual(rev3["run_status"], "completed")
+
+    def test_long_stage_wait_continuation_live_stream_and_steer(self) -> None:
+        gate = threading.Event()
+        streamed = threading.Event()
+
+        def slow_runner(thread_id: str, turn_id: str, _text: str) -> None:
+            now = int(time.time() * 1000)
+            self.client.emit("turn/started", {"threadId": thread_id, "turn": {"id": turn_id, "status": "inProgress"}})
+            self.client.emit("item/started", {"threadId": thread_id, "turnId": turn_id, "startedAtMs": now, "item": {"type": "reasoning", "id": "live-r1", "summary": [], "content": []}})
+            self.client.emit("item/reasoning/summaryTextDelta", {"threadId": thread_id, "turnId": turn_id, "itemId": "live-r1", "summaryIndex": 0, "delta": "Streaming live thought..."})
+            self.client.emit("item/started", {"threadId": thread_id, "turnId": turn_id, "startedAtMs": now + 10, "item": {"type": "agentMessage", "id": "live-m1", "text": ""}})
+            self.client.emit("item/agentMessage/delta", {"threadId": thread_id, "turnId": turn_id, "itemId": "live-m1", "delta": "Partial live answer"})
+            streamed.set()
+            gate.wait(timeout=5.0)
+            self.client.emit("item/completed", {"threadId": thread_id, "turnId": turn_id, "completedAtMs": now + 400, "item": {"type": "agentMessage", "id": "live-m1", "text": "Partial live answer — complete!"}})
+            self.client.emit("turn/completed", {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed", "durationMs": 400}})
+
+        self.client.custom_turn_runner = slow_runner
+        run = self.manager.create_run("Slow Render", str(self.work_dir), "Long job", ["Stage 1"])
+        run_id = run["run_id"]
+
+        # Short wait window -> returns status='running' without timing out!
+        snap = self.manager.run_stage(run_id, "stage-1", "Render video", wait_sec=0.25)
+        self.assertEqual(snap["status"], "running")
+        self.assertTrue(streamed.wait(timeout=2.0))
+
+        # Frontend polling sees live in-flight items immediately while still running!
+        app_state = self.manager.get_app_state(run_id=run_id, since_seq=0)
+        live_kinds = {item["kind"] for item in app_state["live_items"]}
+        self.assertIn("reasoning", live_kinds)
+        self.assertIn("message", live_kinds)
+
+        # User injects live mid-turn steer
+        steer_res = self.manager.steer(run_id, action="steer", message="Use 60fps", source="user")
+        self.assertTrue(steer_res["ok"])
+        self.assertEqual(len(self.client.steers), 1)
+        self.assertEqual(self.client.steers[0]["text"], "Use 60fps")
+
+        # Release turn and continue waiting via forge_wait_stage
+        gate.set()
+        done = self.manager.wait_stage(run_id, wait_sec=5.0)
+        self.assertEqual(done["status"], "completed")
+        self.assertIn("Partial live answer", done["receipt"]["codex_reply_excerpt"])
+
+    def test_user_early_approve_override(self) -> None:
+        run = self.manager.create_run("Override Test", str(self.work_dir), "Test override", ["S1", "S2"])
+        run_id = run["run_id"]
+        res = self.manager.steer(run_id, action="approve_now", message="Looks great!", source="user")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["next_stage_id"], "stage-2")
+        meta = self.manager.get_run(run_id)
+        self.assertEqual(meta["stages"][0]["status"], "user_approved")
+        self.assertEqual(meta["active_stage_id"], "stage-2")
+
+    def test_mcp_protocol_and_single_file_ui_bundle(self) -> None:
+        ui_html = ROOT / "ui" / "dist" / "app.html"
+        self.assertTrue(ui_html.is_file(), f"Missing built UI bundle at {ui_html}")
+        html_text = ui_html.read_text(encoding="utf-8")
+        # Strictly verify SEP-1865 CSP compliance: under 10 MiB and zero external scripts/stylesheets
+        self.assertLess(len(html_text.encode("utf-8")), 10 * 1024 * 1024)
+        self.assertNotIn("<script src=", html_text.lower())
+        self.assertNotIn("<link rel=\"stylesheet\" href=\"http", html_text.lower())
+
+        mcp = CodexForgeMcpServer(self.manager, ui_html)
+        init = mcp.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
+        self.assertEqual(init["result"]["serverInfo"]["name"], "codex-forge")
+
+        tools_resp = mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+        self.assertIn("forge_open_panel", tools)
+        eps = tools["forge_open_panel"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+        ep_types = {ep["type"] for ep in eps}
+        self.assertEqual(ep_types, {"aux_pane"})
+        self.assertEqual(tools["forge_app_state"]["_meta"]["ui"]["visibility"], ["app"])
+
+        res_read = mcp.handle_message({"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": APP_URI}})
+        content0 = res_read["result"]["contents"][0]
+        self.assertEqual(content0["mimeType"], APP_MIME)
+        self.assertIn("ag-shimmer", content0["text"])
+
+        # Calling forge_open_panel with empty {} works as required by SEP-1865 entrypoints
+        open_res = mcp.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "forge_open_panel", "arguments": {}}})
+        self.assertFalse(open_res["result"].get("isError", False))
+        self.assertEqual(open_res["result"]["structuredContent"]["view_mode"], "panel")
+
+    def test_non_invasive_git_best_snapshot(self) -> None:
+        # Initialize a temporary git repo to verify hidden ref snapshot never pollutes branches
+        subprocess.run(["git", "-C", str(self.work_dir), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.work_dir), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.work_dir), "config", "user.name", "Test"], check=True, capture_output=True)
+        (self.work_dir / "init.txt").write_text("v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.work_dir), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.work_dir), "commit", "-m", "init"], check=True, capture_output=True)
+
+        run = self.manager.create_run("Git Snap", str(self.work_dir), "Goal", ["S1"], git_snapshot=True)
+        (self.work_dir / "new_work.py").write_text("x = 42\n", encoding="utf-8")
+        rev = self.manager.record_review(run["run_id"], "stage-1", score=9.6, deductions=[], verdict="pass")
+        self.assertIsNotNone(rev["best_git_ref"])
+        self.assertIn("refs/codex-forge/best/", rev["best_git_ref"])
+        # Working tree status untouched (new_work.py remains untracked in real git index)
+        st = subprocess.run(["git", "-C", str(self.work_dir), "status", "--porcelain"], capture_output=True, text=True, check=True)
+        self.assertIn("?? new_work.py", st.stdout)
+
+    def test_default_native_subagent_mode_forge_invoke_and_config(self) -> None:
+        ui_html = ROOT / "ui" / "dist" / "app.html"
+        mcp = CodexForgeMcpServer(self.manager, ui_html)
+
+        # 1. Calling forge_invoke without run_id spawns a default native subagent (no stages or review required)
+        inv1 = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_invoke",
+                    "arguments": {
+                        "title": "Codebase Helper",
+                        "cwd": str(self.work_dir),
+                        "prompt": "Implement add() cleanly",
+                        "wait_sec": 10,
+                    },
+                },
+            }
+        )
+        self.assertFalse(inv1["result"].get("isError", False))
+        sc1 = inv1["result"]["structuredContent"]
+        run_id = sc1["run_id"]
+        self.assertEqual(sc1["run"]["mode"], "subagent")
+        self.assertEqual(sc1["run"]["status"], "completed")
+        self.assertEqual(sc1["result"]["stage_status"], "completed")
+        self.assertEqual(sc1["result"]["thread_id"], "thread-mock-1")
+
+        # 2. Sending a follow-up via forge_invoke(run_id=...) reuses the exact same persistent thread_id
+        inv2 = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_invoke",
+                    "arguments": {
+                        "run_id": run_id,
+                        "prompt": "Now fill empty.txt and re-run pytest",
+                        "reasoning_effort": "max",
+                        "wait_sec": 10,
+                    },
+                },
+            }
+        )
+        self.assertFalse(inv2["result"].get("isError", False))
+        sc2 = inv2["result"]["structuredContent"]
+        self.assertEqual(sc2["result"]["thread_id"], "thread-mock-1")
+        self.assertEqual(len(self.client.thread_starts), 1)
+        self.assertEqual(sc2["run"]["mode"], "subagent")
+        self.assertEqual(sc2["run"]["status"], "completed")
+        self.assertEqual(sc2["run"]["reasoning_effort"], "max")
+
+        # 3. Registered model list never includes Gemini and set_config persists cleanly
+        reg = self.manager.get_registered_models()
+        for m in reg["models"]:
+            self.assertNotIn("gemini", m["id"].lower())
+            self.assertNotIn("gemini", m["display_name"].lower())
+
+        cfg_res = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_app_user_action",
+                    "arguments": {
+                        "action": "set_config",
+                        "run_id": run_id,
+                        "model": "gpt-5.4-codex",
+                        "reasoning_effort": "high",
+                        "sandbox": "workspace-write",
+                        "approval_policy": "on-request",
+                    },
+                },
+            }
+        )
+        self.assertTrue(cfg_res["result"]["structuredContent"]["ok"])
+        updated = self.manager.get_run(run_id)
+        self.assertEqual(updated["model"], "gpt-5.4-codex")
+        self.assertEqual(updated["reasoning_effort"], "high")
+        self.assertEqual(updated["sandbox"], "workspace-write")
+        self.assertEqual(updated["approval_policy"], "on-request")
+
+
+if __name__ == "__main__":
+    unittest.main()
