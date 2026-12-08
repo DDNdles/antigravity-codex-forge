@@ -18,7 +18,7 @@ const stripUnusedZodLocales = {
   },
 };
 
-const [jsResult, cssResult] = await Promise.all([
+const [jsResult, cssResult, inlineJsResult, inlineCssResult] = await Promise.all([
   build({
     entryPoints: [resolve(__dirname, "src/main.ts")],
     bundle: true,
@@ -35,10 +35,27 @@ const [jsResult, cssResult] = await Promise.all([
     minify: true,
     write: false,
   }),
+  build({
+    entryPoints: [resolve(__dirname, "src/inline_main.ts")],
+    bundle: true,
+    format: "iife",
+    target: ["es2022"],
+    minify: true,
+    write: false,
+    platform: "browser",
+  }),
+  build({
+    entryPoints: [resolve(__dirname, "src/inline_styles.css")],
+    bundle: false,
+    minify: true,
+    write: false,
+  }),
 ]);
 
 const jsCode = jsResult.outputFiles[0].text;
 const cssCode = cssResult.outputFiles[0].text;
+const inlineJsCode = inlineJsResult.outputFiles[0].text;
+const inlineCssCode = inlineCssResult.outputFiles[0].text;
 const template = readFileSync(resolve(__dirname, "src/template.html"), "utf8");
 
 // Embed the native variable fonts (Google Sans Flex at wdth 92, opsz 8-40,
@@ -61,7 +78,6 @@ const fontCss =
 // Safely inline JS/CSS without accidental </script> or </style> termination
 const safeCss = (fontCss + cssCode).replace(/<\/style>/gi, "<\\/style>");
 const safeJs = jsCode.replace(/<\/script>/gi, "<\\/script>");
-
 const html = template
   .replace("/*__CODEX_FORGE_CSS__*/", () => safeCss)
   .replace("/*__CODEX_FORGE_JS__*/", () => safeJs);
@@ -69,5 +85,17 @@ const html = template
 const outFile = resolve(distDir, "app.html");
 writeFileSync(outFile, html, "utf8");
 
+// Ultra-light inline card bundle (zero embedded fonts, zero zod/ext-apps)
+const safeInlineCss = inlineCssCode.replace(/<\/style>/gi, "<\\/style>");
+const safeInlineJs = inlineJsCode.replace(/<\/script>/gi, "<\\/script>");
+const inlineHtml = template
+  .replace("/*__CODEX_FORGE_CSS__*/", () => safeInlineCss)
+  .replace("/*__CODEX_FORGE_JS__*/", () => safeInlineJs);
+
+const inlineOutFile = resolve(distDir, "inline.html");
+writeFileSync(inlineOutFile, inlineHtml, "utf8");
+
 const kb = (Buffer.byteLength(html, "utf8") / 1024).toFixed(1);
+const inlineKb = (Buffer.byteLength(inlineHtml, "utf8") / 1024).toFixed(1);
 console.log(`Built single-file MCP App: ${outFile} (${kb} KB)`);
+console.log(`Built ultra-light inline MCP App: ${inlineOutFile} (${inlineKb} KB)`);

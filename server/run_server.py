@@ -34,11 +34,12 @@ from server.trace_store import TraceStore
 from server.wait_run import format_receipt_markdown
 
 APP_URI = "ui://codex-forge/app.html"
+INLINE_URI = "ui://codex-forge/inline.html"
 APP_MIME = "text/html;profile=mcp-app"
 
 INLINE_UI_META = {
     "ui": {
-        "resourceUri": APP_URI,
+        "resourceUri": INLINE_URI,
     }
 }
 
@@ -118,9 +119,9 @@ class CodexForgeMcpServer:
     ) -> None:
         self.manager = manager
         self.ui_html_path = Path(ui_html_path)
+        self.inline_html_path = self.ui_html_path.parent / "inline.html"
         self._ui_html_cache_lock = threading.Lock()
-        self._ui_html_cache_sig: Optional[tuple[str, int, int]] = None
-        self._ui_html_cache_text: Optional[str] = None
+        self._ui_html_cache: dict[str, tuple[tuple[str, int, int], str]] = {}
         self._notification_sender: Optional[Any] = None
         self._tool_defs = self._build_tool_definitions()
         if hasattr(self.manager, "set_settings_changed_handler"):
@@ -458,6 +459,7 @@ class CodexForgeMcpServer:
                         "since_stream_seq": {"type": "integer", "default": 0},
                         "wait_ms": {"type": "integer", "default": 0},
                         "include_runs": {"type": "boolean", "default": False},
+                        "lite": {"type": "boolean", "default": False},
                     },
                 },
                 "_meta": APP_ONLY_META,
@@ -588,7 +590,14 @@ class CodexForgeMcpServer:
                                 "description": "1:1 Antigravity Subagent live monitor and control panel for Codex Forge.",
                                 "mimeType": APP_MIME,
                                 "_meta": {"ui": {"prefersBorder": False}},
-                            }
+                            },
+                            {
+                                "uri": INLINE_URI,
+                                "name": "Codex Forge Inline",
+                                "description": "Ultra-light inline status card for Codex Forge subagent turns.",
+                                "mimeType": APP_MIME,
+                                "_meta": {"ui": {"prefersBorder": False}},
+                            },
                         ]
                     },
                 )
@@ -598,15 +607,18 @@ class CodexForgeMcpServer:
 
             if method == "resources/read":
                 uri = str(params.get("uri") or "")
-                if uri != APP_URI:
+                if uri == APP_URI:
+                    html = self._load_ui_html()
+                elif uri == INLINE_URI:
+                    html = self._load_inline_html()
+                else:
                     return self._err(req_id, -32602, f"Unknown resource URI: {uri}")
-                html = self._load_ui_html()
                 return self._ok(
                     req_id,
                     {
                         "contents": [
                             {
-                                "uri": APP_URI,
+                                "uri": uri,
                                 "mimeType": APP_MIME,
                                 "text": html,
                                 "_meta": {"ui": {"prefersBorder": False}},
@@ -634,27 +646,42 @@ class CodexForgeMcpServer:
                 },
             )
 
-    def _load_ui_html(self) -> str:
-        override = os.environ.get("CODEX_FORGE_UI_HTML")
-        path = Path(override) if override else self.ui_html_path
+    def _load_cached_html(self, path: Path) -> Optional[str]:
         try:
             st = path.stat()
             sig = (str(path), st.st_mtime_ns, st.st_size)
         except OSError:
-            return (
-                "<!doctype html><html><body style='font-family:system-ui;padding:16px'>"
-                "<h3>Codex Forge UI bundle not built yet</h3>"
-                f"<p>Expected: <code>{path}</code></p>"
-                "</body></html>"
-            )
+            return None
+        key = str(path)
         with self._ui_html_cache_lock:
-            if self._ui_html_cache_sig == sig and self._ui_html_cache_text is not None:
-                return self._ui_html_cache_text
+            cached = self._ui_html_cache.get(key)
+            if cached is not None and cached[0] == sig:
+                return cached[1]
         text = path.read_text(encoding="utf-8")
         with self._ui_html_cache_lock:
-            self._ui_html_cache_sig = sig
-            self._ui_html_cache_text = text
+            self._ui_html_cache[key] = (sig, text)
         return text
+
+    def _load_ui_html(self) -> str:
+        override = os.environ.get("CODEX_FORGE_UI_HTML")
+        path = Path(override) if override else self.ui_html_path
+        text = self._load_cached_html(path)
+        if text is not None:
+            return text
+        return (
+            "<!doctype html><html><body style='font-family:system-ui;padding:16px'>"
+            "<h3>Codex Forge UI bundle not built yet</h3>"
+            f"<p>Expected: <code>{path}</code></p>"
+            "</body></html>"
+        )
+
+    def _load_inline_html(self) -> str:
+        override = os.environ.get("CODEX_FORGE_INLINE_HTML")
+        path = Path(override) if override else self.inline_html_path
+        text = self._load_cached_html(path)
+        if text is not None:
+            return text
+        return self._load_ui_html()
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "forge_invoke":
@@ -890,6 +917,7 @@ class CodexForgeMcpServer:
                 include_runs=bool(args.get("include_runs", False)),
                 since_stream_seq=int(args.get("since_stream_seq") or 0),
                 wait_ms=int(args.get("wait_ms") or 0),
+                lite=bool(args.get("lite", False)),
             )
             return {
                 "content": [{"type": "text", "text": "ok"}],

@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from server.run_manager import RunManager
-from server.run_server import APP_MIME, APP_URI, CodexForgeMcpServer
+from server.run_server import APP_MIME, APP_URI, INLINE_URI, CodexForgeMcpServer
 from server.trace_store import TraceStore
 
 
@@ -635,10 +635,27 @@ class CodexForgeTests(unittest.TestCase):
         tools_resp = mcp.handle_message({"jsonrpc": "2.0", "id": 40, "method": "tools/list", "params": {}})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
 
-        # Official-subagent reactive mode: forge_wait_stage is NOT exposed in tools/list
+        # Official-subagent reactive mode: forge_invoke uses ultra-light INLINE_URI,
+        # forge_open_panel uses full APP_URI, and forge_wait_stage is NOT exposed in tools/list
         self.assertIn("_meta", tools["forge_invoke"])
-        self.assertEqual(tools["forge_invoke"]["_meta"]["ui"]["resourceUri"], APP_URI)
+        self.assertEqual(tools["forge_invoke"]["_meta"]["ui"]["resourceUri"], INLINE_URI)
+        self.assertEqual(tools["forge_open_panel"]["_meta"]["ui"]["resourceUri"], APP_URI)
         self.assertNotIn("forge_wait_stage", tools)
+
+        # Inline resource is registered and dramatically smaller than full panel bundle
+        res_list = mcp.handle_message({"jsonrpc": "2.0", "id": 401, "method": "resources/list", "params": {}})
+        uris = [r["uri"] for r in res_list["result"]["resources"]]
+        self.assertIn(APP_URI, uris)
+        self.assertIn(INLINE_URI, uris)
+        inline_read = mcp.handle_message({"jsonrpc": "2.0", "id": 402, "method": "resources/read", "params": {"uri": INLINE_URI}})
+        inline_text = inline_read["result"]["contents"][0]["text"]
+        self.assertLess(len(inline_text.encode("utf-8")), 40_000)
+        self.assertIn("ag-ico ag-chevron", inline_text)
+
+        # lite=True skips heavy models/usage/projects metadata for instant inline expand
+        lite_state = self.manager.get_app_state(run_id="", lite=True)
+        self.assertNotIn("codex_models", lite_state)
+        self.assertNotIn("codex_defaults", lite_state)
 
         # 1. Default forge_invoke dispatches immediately (<0.5s) and returns wait_command
         self.client.turn_delay_sec = 0.25

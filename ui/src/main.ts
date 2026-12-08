@@ -635,7 +635,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.6" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.7" }, {});
     this.setupSdkHandlers();
   }
 
@@ -651,7 +651,9 @@ class CodexForgeApp {
         }
         if (typeof a.run_id === "string" && a.run_id.trim()) {
           const rid = a.run_id.trim();
-          if (rid !== this.activeRunId) {
+          if (this.mode === "inline") {
+            if (!this.activeRunId) this.activeRunId = rid;
+          } else if (rid !== this.activeRunId) {
             this.switchRun(rid, true);
           } else {
             void this.pollNow(false, 0);
@@ -714,10 +716,9 @@ class CodexForgeApp {
         // forge_open_panel already delivered the full state snapshot; go straight to incremental long-poll
         this.scheduleNextPoll();
       } else if (this.mode === "inline") {
-        if (this.isInlineRoundRunning() || this.events.length === 0) {
+        // ZERO RPCs when collapsed and already completed; only poll if running or user expanded
+        if (this.isInlineRoundRunning() || (this.inlineExpanded && this.events.length === 0)) {
           void this.pollNow(false, 0);
-        } else {
-          this.scheduleNextPoll();
         }
       } else {
         void this.pollNow(true, 0);
@@ -780,8 +781,13 @@ class CodexForgeApp {
     }
 
     if (!this.receivedInitialState) {
-      this.render();
-      await this.pollNow(this.mode === "panel", 0);
+      if (this.mode === "inline") {
+        // Wait for host tool-result notification without firing an eager RPC storm
+        this.render();
+      } else {
+        this.render();
+        await this.pollNow(true, 0);
+      }
     }
     this.startClockLoop();
   }
@@ -837,12 +843,9 @@ class CodexForgeApp {
   private scheduleNextPoll(): void {
     if (this.pollTimer !== null) window.clearTimeout(this.pollTimer);
     if (this.mode === "inline" && this.run && !this.isInlineRoundRunning()) {
-      // Completed inline cards stop background long-polling once their events are loaded
-      // (or on historical cards) so multiple cards never starve MCP server workers.
-      if (this.events.length > 0 || this.inlineToolName === "forge_create_run") {
-        this.pollTimer = null;
-        return;
-      }
+      // Completed inline cards NEVER background-poll; events load lazily on click.
+      this.pollTimer = null;
+      return;
     }
     const isRunning =
       this.mode === "inline"
@@ -875,6 +878,7 @@ class CodexForgeApp {
           since_stream_seq: this.lastStreamSeq,
           wait_ms: this.forceEmptyNewChat ? 0 : waitMs,
           include_runs: needRuns,
+          lite: this.mode === "inline",
         },
       });
       if (epoch !== this.pollEpoch) return;
@@ -1057,8 +1061,11 @@ class CodexForgeApp {
         this.inlineExpanded = !this.inlineExpanded;
         document.getElementById("ag-inline-acc")?.classList.toggle("is-open", this.inlineExpanded);
         headBtn?.setAttribute("aria-expanded", this.inlineExpanded ? "true" : "false");
-        if (this.inlineExpanded && this.events.length === 0) {
-          void this.pollNow(false, 0);
+        if (this.inlineExpanded) {
+          this.renderInlineSurface();
+          if (this.events.length === 0) {
+            void this.pollNow(false, 0);
+          }
         }
       });
     }
@@ -1078,12 +1085,15 @@ class CodexForgeApp {
     const r = this.run;
     const stageId = this.inlineStageId || r.active_stage_id || "";
     const stageObj = r.stages.find((s) => s.stage_id === stageId) || r.stages[0];
-    const turns = buildNativeTurns(
-      this.events,
-      this.liveItems,
-      stageId || null,
-      this.inlineRound > 0 ? this.inlineRound : null
-    );
+    // Only build heavy turn/markdown trees when expanded (0 DOM work while collapsed!)
+    const turns = this.inlineExpanded
+      ? buildNativeTurns(
+          this.events,
+          this.liveItems,
+          stageId || null,
+          this.inlineRound > 0 ? this.inlineRound : null
+        )
+      : [];
     const turn0 = turns[0];
     const thisRoundRunning = this.isInlineRoundRunning();
 
@@ -1156,6 +1166,10 @@ class CodexForgeApp {
               : ""
         }
         ${icons.chevronRight(14)}`;
+    }
+
+    if (!this.inlineExpanded) {
+      return;
     }
 
     if (turns.length > 0) {

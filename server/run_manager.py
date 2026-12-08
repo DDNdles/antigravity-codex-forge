@@ -1901,6 +1901,7 @@ class RunManager:
         include_runs: bool = False,
         since_stream_seq: int = 0,
         wait_ms: int = 0,
+        lite: bool = False,
     ) -> dict[str, Any]:
         resolved = self.resolve_run_id(run_id)
         if wait_ms and int(wait_ms) > 0:
@@ -1913,13 +1914,15 @@ class RunManager:
             if not resolved:
                 resolved = self.resolve_run_id(run_id)
 
-        runs_list = self.store.list_runs(limit=50) if include_runs else None
-        include_models = include_runs or int(since_seq or 0) == 0
+        runs_list = self.store.list_runs(limit=50) if (include_runs and not lite) else None
+        include_models = (not lite) and (include_runs or int(since_seq or 0) == 0)
         models_bundle = self.get_registered_models(force_refresh=False, allow_spawn=False) if include_models else None
-        codex_usage = self.get_codex_usage(force_refresh=False, allow_spawn=False) if include_models else (
-            dict(self._usage_cache) if isinstance(self._usage_cache, dict) else None
+        codex_usage = (
+            self.get_codex_usage(force_refresh=False, allow_spawn=False)
+            if include_models
+            else (None if lite else (dict(self._usage_cache) if isinstance(self._usage_cache, dict) else None))
         )
-        projects_list = _read_antigravity_projects() if (include_models or not resolved) else None
+        projects_list = _read_antigravity_projects() if ((not lite) and (include_models or not resolved)) else None
 
         default_cwd = os.getcwd()
         if not resolved:
