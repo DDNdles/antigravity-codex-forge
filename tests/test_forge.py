@@ -624,6 +624,57 @@ class CodexForgeTests(unittest.TestCase):
         self.assertEqual(sc["codex_usage"]["plan_label"], "Plus")
         self.assertEqual(sc["codex_usage"]["buckets"][0]["windows"][0]["remaining_percent"], 68)
 
+    def test_wait_stage_has_no_duplicate_inline_ui_and_icons_rotate(self) -> None:
+        ui_html = ROOT / "ui" / "dist" / "app.html"
+        html_text = ui_html.read_text(encoding="utf-8")
+        # Chevron and spinner icons MUST emit semantic classes for rotation & spin animations
+        self.assertIn("ag-ico ag-chevron", html_text)
+        self.assertIn("ag-ico ag-spinner", html_text)
+
+        mcp = CodexForgeMcpServer(self.manager, ui_html)
+        tools_resp = mcp.handle_message({"jsonrpc": "2.0", "id": 40, "method": "tools/list", "params": {}})
+        tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+
+        # Only invocation tools expose INLINE_UI_META; wait polling must NOT spawn duplicate inline cards
+        self.assertIn("_meta", tools["forge_invoke"])
+        self.assertEqual(tools["forge_invoke"]["_meta"]["ui"]["resourceUri"], APP_URI)
+        self.assertNotIn("_meta", tools["forge_wait_stage"])
+
+        inv = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_invoke",
+                    "arguments": {
+                        "title": "Inline Check",
+                        "cwd": str(self.work_dir),
+                        "prompt": "## Verify build\nRun tests and check output",
+                        "wait_sec": 10,
+                    },
+                },
+            }
+        )
+        sc_inv = inv["result"]["structuredContent"]
+        self.assertEqual(sc_inv["view_mode"], "inline")
+        self.assertEqual(sc_inv["prompt_summary"], "Verify build")
+
+        wait = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_wait_stage",
+                    "arguments": {"run_id": sc_inv["run_id"], "wait_sec": 5},
+                },
+            }
+        )
+        sc_wait = wait["result"]["structuredContent"]
+        self.assertNotIn("view_mode", sc_wait)
+        self.assertEqual(sc_wait["tool"], "forge_wait_stage")
+
 
 if __name__ == "__main__":
     unittest.main()

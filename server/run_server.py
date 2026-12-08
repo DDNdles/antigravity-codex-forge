@@ -59,6 +59,20 @@ APP_ONLY_META = {
 }
 
 
+def _summarize_prompt_line(prompt: str, limit: int = 88) -> str:
+    """Extract a clean single-line summary from a prompt for inline card headers."""
+    for raw_line in (prompt or "").splitlines():
+        line = " ".join(raw_line.strip().split())
+        if not line:
+            continue
+        # Strip leading markdown heading / bullet markers for cleaner 1-line display
+        cleaned = line.lstrip("#*-•> ").strip() or line
+        if len(cleaned) > limit:
+            return cleaned[: limit - 1].rstrip() + "…"
+        return cleaned
+    return ""
+
+
 def _format_receipt_markdown(res: dict[str, Any]) -> str:
     """Format a compact, high-signal text summary for Gemini without dumping raw logs."""
     status = res.get("status", "")
@@ -324,7 +338,8 @@ class CodexForgeMcpServer:
                 "title": "Wait for Running Codex Stage",
                 "description": (
                     "Continue waiting for a long-running Codex stage without MCP timeout. "
-                    "Returns the deterministic Verification Receipt once completed, or another live snapshot."
+                    "Silently resumes waiting without spawning duplicate chat cards, and returns "
+                    "the deterministic Verification Receipt once completed or another live snapshot."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -338,7 +353,6 @@ class CodexForgeMcpServer:
                     },
                     "required": ["run_id"],
                 },
-                "_meta": INLINE_UI_META,
             },
             {
                 "name": "forge_search_trace",
@@ -653,6 +667,7 @@ class CodexForgeMcpServer:
                     "run_id": rid,
                     "stage_id": str(res.get("stage_id") or "stage-1"),
                     "round": int(res.get("round") or 0),
+                    "prompt_summary": _summarize_prompt_line(str(args.get("prompt") or "")),
                     "run": meta,
                     "result": res,
                 },
@@ -738,6 +753,7 @@ class CodexForgeMcpServer:
                     "run_id": str(args["run_id"]),
                     "stage_id": str(res.get("stage_id") or args.get("stage_id") or "stage-1"),
                     "round": int(res.get("round") or 0),
+                    "prompt_summary": _summarize_prompt_line(str(args.get("prompt") or "")),
                     "run": meta,
                     "result": res,
                 },
@@ -752,7 +768,6 @@ class CodexForgeMcpServer:
             return {
                 "content": [{"type": "text", "text": _format_receipt_markdown(res)}],
                 "structuredContent": {
-                    "view_mode": "inline",
                     "tool": "forge_wait_stage",
                     "run_id": str(args["run_id"]),
                     "stage_id": str(res.get("stage_id") or ""),

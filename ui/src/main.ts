@@ -80,6 +80,16 @@ function toFileUri(cwd: string, filePath: string): string {
   return `file://${encodeURI(norm.startsWith("/") ? norm : `/${norm}`)}`;
 }
 
+function extractPromptSummary(text?: string | null, limit = 68): string {
+  const raw = String(text || "");
+  for (const line of raw.split(/\r?\n/)) {
+    const cleaned = line.replace(/\s+/g, " ").trim().replace(/^[#*\-•>]+\s*/, "").trim();
+    if (!cleaned) continue;
+    return cleaned.length > limit ? `${cleaned.slice(0, limit - 1).trimEnd()}…` : cleaned;
+  }
+  return "";
+}
+
 function splitVerbTarget(summary: string): { verb: string; target: string } {
   const s = (summary || "").trim();
   const spaceIdx = s.indexOf(" ");
@@ -553,8 +563,10 @@ class CodexForgeApp {
   private inlineToolName = "";
   private inlineStageId = "";
   private inlineRound = 0;
+  private inlinePromptSummary = "";
   private inlinePayload: any = null;
-  private inlineExpanded = true;
+  private inlineExpanded = false;
+  private inlineUserToggled = false;
 
   private isGlobalSurface = false;
   private canSendMessage = false;
@@ -620,7 +632,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.2" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.3" }, {});
     this.setupSdkHandlers();
   }
 
@@ -630,6 +642,9 @@ class CodexForgeApp {
         const a = args as Record<string, any>;
         if (typeof a.stage_id === "string" && a.stage_id.trim()) {
           this.inlineStageId = a.stage_id.trim();
+        }
+        if (typeof a.prompt === "string" && a.prompt.trim()) {
+          this.inlinePromptSummary = extractPromptSummary(a.prompt);
         }
         if (typeof a.run_id === "string" && a.run_id.trim()) {
           const rid = a.run_id.trim();
@@ -649,6 +664,9 @@ class CodexForgeApp {
       if (typeof sc.tool === "string") this.inlineToolName = sc.tool;
       if (typeof sc.stage_id === "string" && sc.stage_id) this.inlineStageId = sc.stage_id;
       if (typeof sc.round === "number" && sc.round > 0) this.inlineRound = sc.round;
+      if (typeof sc.prompt_summary === "string" && sc.prompt_summary.trim()) {
+        this.inlinePromptSummary = extractPromptSummary(sc.prompt_summary);
+      }
       this.inlinePayload = sc;
 
       if (sc.view_mode === "panel") {
@@ -764,9 +782,45 @@ class CodexForgeApp {
   // Push-Grade Long-Poll Loop
   // ---------------------------------------------------------------------------
 
+  private isInlineRoundRunning(): boolean {
+    if (!this.run) return true;
+    const r = this.run;
+    const stageId = this.inlineStageId || r.active_stage_id || "";
+    const stageObj = r.stages.find((s) => s.stage_id === stageId) || r.stages[0];
+    if (this.inlineToolName === "forge_create_run") {
+      return r.status === "running";
+    }
+    const payloadStatus = String(this.inlinePayload?.result?.status || "");
+    const hasPayloadReceipt = Boolean(this.inlinePayload?.result?.receipt);
+    if (hasPayloadReceipt || payloadStatus === "completed" || payloadStatus === "failed") {
+      return false;
+    }
+    const hasEventReceipt = this.events.some(
+      (ev) =>
+        ev.kind === "receipt" &&
+        (!stageId || ev.stage_id === stageId) &&
+        (!this.inlineRound || ev.round === this.inlineRound)
+    );
+    if (hasEventReceipt) return false;
+    const currentRound = Number(stageObj?.current_round || 0);
+    if (this.inlineRound > 0 && currentRound > this.inlineRound) return false;
+    return r.status === "running";
+  }
+
   private scheduleNextPoll(): void {
     if (this.pollTimer !== null) window.clearTimeout(this.pollTimer);
-    const isRunning = this.run?.status === "running" || this.liveItems.length > 0;
+    if (this.mode === "inline" && this.run && !this.isInlineRoundRunning()) {
+      // Completed inline cards stop background long-polling once their events are loaded
+      // (or on historical cards) so multiple cards never starve MCP server workers.
+      if (this.events.length > 0 || this.inlineToolName === "forge_create_run") {
+        this.pollTimer = null;
+        return;
+      }
+    }
+    const isRunning =
+      this.mode === "inline"
+        ? this.isInlineRoundRunning()
+        : this.run?.status === "running" || this.liveItems.length > 0;
     const delayMs = isRunning ? 25 : 160;
     const waitMs = isRunning ? 1000 : 1800;
     this.pollTimer = window.setTimeout(() => {
@@ -945,63 +999,163 @@ class CodexForgeApp {
       return;
     }
 
-    // 2. Native Antigravity Subagent Inline Stream ("Started Codex Subagent ∨")
+    // 2. Native Antigravity Subagent Inline Stream ("Codex #1 · Task · 2m >")
+    let accEl = document.getElementById("ag-inline-acc");
     let headBtn = document.getElementById("ag-inline-head-btn");
     let bodyHost = document.getElementById("ag-inline-timeline");
-    if (!headBtn || !bodyHost) {
+    if (!accEl || !headBtn || !bodyHost) {
       surface.innerHTML = `
         <div class="${this.inlineExpanded ? "is-open" : ""}" id="ag-inline-acc" data-acc-container="1">
-          <button type="button" class="ag-inline-head" id="ag-inline-head-btn"></button>
+          <button type="button" class="ag-inline-head" id="ag-inline-head-btn" aria-expanded="${this.inlineExpanded ? "true" : "false"}"></button>
           <div class="ag-accordion-body">
             <div class="ag-accordion-inner">
               <div class="ag-inline-body" id="ag-inline-timeline"></div>
             </div>
           </div>
         </div>`;
+      accEl = document.getElementById("ag-inline-acc");
       headBtn = document.getElementById("ag-inline-head-btn");
       bodyHost = document.getElementById("ag-inline-timeline");
       headBtn?.addEventListener("click", () => {
+        this.inlineUserToggled = true;
         this.inlineExpanded = !this.inlineExpanded;
         document.getElementById("ag-inline-acc")?.classList.toggle("is-open", this.inlineExpanded);
+        headBtn?.setAttribute("aria-expanded", this.inlineExpanded ? "true" : "false");
+        if (this.inlineExpanded && this.events.length === 0) {
+          void this.pollNow(false, 0);
+        }
       });
     }
-    if (!headBtn || !bodyHost) return;
+    if (!accEl || !headBtn || !bodyHost) return;
 
     if (!this.run) {
       if (headBtn.dataset.sig !== "connecting") {
         headBtn.dataset.sig = "connecting";
-        headBtn.innerHTML = `${icons.spinner(13)}${shimmerText("Starting Codex Subagent…")}${icons.chevronRight(11)}`;
+        const label = this.inlinePromptSummary
+          ? `Starting Codex · ${this.inlinePromptSummary}`
+          : "Starting Codex Subagent…";
+        headBtn.innerHTML = `${icons.spinner(13)}${shimmerText(escapeHtml(label))}${icons.chevronRight(12)}`;
       }
       return;
     }
 
     const r = this.run;
-    const isRunning = r.status === "running";
     const stageId = this.inlineStageId || r.active_stage_id || "";
     const stageObj = r.stages.find((s) => s.stage_id === stageId) || r.stages[0];
-    const nowServer = Date.now() + this.serverOffsetMs;
-    const elapsed = r.turn_started_at_ms && isRunning ? formatWorkedDuration(nowServer - r.turn_started_at_ms) : "";
-
-    const titleText = isRunning
-      ? `${r.active_focus || "Working…"}`
-      : `Codex Subagent · ${stageObj?.title || r.title}`;
-    const headSig = `${r.run_id}|${stageId}|${r.status}|${titleText}`;
-    if (headBtn.dataset.sig !== headSig) {
-      headBtn.dataset.sig = headSig;
-      headBtn.innerHTML = `
-        ${isRunning ? icons.spinner(13) : icons.subagent(13)}
-        ${isRunning ? shimmerText(escapeHtml(titleText)) : escapeHtml(titleText)}
-        ${isRunning ? `<span class="ag-dur" id="ag-inline-elapsed">${elapsed}</span>` : ""}
-        ${icons.chevronRight(11)}`;
-    }
-
     const turns = buildNativeTurns(
       this.events,
       this.liveItems,
       stageId || null,
       this.inlineRound > 0 ? this.inlineRound : null
     );
-    this.patchTurnsContainer(bodyHost, turns, true);
+    const turn0 = turns[0];
+    const thisRoundRunning = this.isInlineRoundRunning();
+
+    // Auto-expand while THIS round is actively running, collapse cleanly once completed
+    // unless the user manually toggled this card.
+    if (!this.inlineUserToggled) {
+      this.inlineExpanded = thisRoundRunning;
+    }
+    accEl.classList.toggle("is-open", this.inlineExpanded);
+    headBtn.setAttribute("aria-expanded", this.inlineExpanded ? "true" : "false");
+
+    const nowServer = Date.now() + this.serverOffsetMs;
+    const elapsed =
+      r.turn_started_at_ms && thisRoundRunning
+        ? formatWorkedDuration(Math.max(0, nowServer - r.turn_started_at_ms))
+        : "";
+
+    const promptText =
+      extractPromptSummary(turn0?.prompt?.payload?.prompt || turn0?.prompt?.payload?.message, 60) ||
+      extractPromptSummary(this.inlinePromptSummary, 60);
+    const baseTitle = (stageObj?.title || r.title || "").trim();
+    const isGenericTitle = !baseTitle || /^codex(?:\s+subagent)?$/i.test(baseTitle);
+    const totalRounds = Number(stageObj?.current_round || 0);
+    const roundBadge = this.inlineRound > 0 && (totalRounds > 1 || this.inlineRound > 1) ? ` #${this.inlineRound}` : "";
+
+    let titleText = "";
+    if (thisRoundRunning) {
+      const focus = (r.active_focus || "").trim();
+      titleText = focus && focus !== "Working…" ? focus : promptText || baseTitle || "Working…";
+    } else if (this.inlineRound > 1 && promptText) {
+      titleText = `Codex${roundBadge} · ${promptText}`;
+    } else if (!isGenericTitle) {
+      titleText = `Codex${roundBadge} · ${baseTitle}`;
+    } else if (promptText) {
+      titleText = `Codex${roundBadge} · ${promptText}`;
+    } else {
+      titleText = `Codex Subagent${roundBadge}`;
+    }
+
+    // Concise per-round meta summary (duration + commands/files or failure status)
+    const receiptObj = (turn0?.receipt?.payload || this.inlinePayload?.result?.receipt || null) as Record<string, any> | null;
+    const turnStatus = String(receiptObj?.turn_status || this.inlinePayload?.result?.status || "");
+    const isFailed = !thisRoundRunning && (turnStatus === "failed" || turnStatus === "interrupted");
+    const metaParts: string[] = [];
+    if (!thisRoundRunning) {
+      const durMs = Number(receiptObj?.duration_ms || turn0?.workDurationMs || 0);
+      const durStr = formatWorkedDuration(durMs);
+      if (durStr) metaParts.push(durStr);
+      const filesCount = Array.isArray(receiptObj?.files_touched) ? receiptObj.files_touched.length : 0;
+      const cmdsCount = Number(receiptObj?.commands_total || 0);
+      if (filesCount > 0) metaParts.push(`${filesCount} ${filesCount === 1 ? "file" : "files"}`);
+      if (cmdsCount > 0) metaParts.push(`${cmdsCount} ${cmdsCount === 1 ? "cmd" : "cmds"}`);
+      if (isFailed) metaParts.push(turnStatus);
+    }
+    const metaText = metaParts.join(" · ");
+
+    const headSig = `${r.run_id}|${stageId}|${this.inlineRound}|${thisRoundRunning}|${isFailed}|${titleText}|${metaText}`;
+    if (headBtn.dataset.sig !== headSig) {
+      headBtn.dataset.sig = headSig;
+      const leadIcon = thisRoundRunning
+        ? icons.spinner(13)
+        : isFailed
+          ? icons.xCircle(13)
+          : icons.subagent(13);
+      headBtn.innerHTML = `
+        ${leadIcon}
+        <span class="ag-inline-title">${thisRoundRunning ? shimmerText(escapeHtml(titleText)) : escapeHtml(titleText)}</span>
+        ${
+          thisRoundRunning
+            ? `<span class="ag-dur" id="ag-inline-elapsed">${elapsed}</span>`
+            : metaText
+              ? `<span class="ag-inline-meta ${isFailed ? "is-err" : ""}">${escapeHtml(metaText)}</span>`
+              : ""
+        }
+        ${icons.chevronRight(12)}`;
+    }
+
+    if (turns.length > 0) {
+      delete bodyHost.dataset.fallbackSig;
+      this.patchTurnsContainer(bodyHost, turns, true);
+    } else {
+      // Fallback when historical/initial inline card expands before trace events finish loading
+      const excerpt = String(receiptObj?.codex_reply_excerpt || "").trim();
+      const recentSteps = Array.isArray(this.inlinePayload?.result?.recent_steps)
+        ? (this.inlinePayload.result.recent_steps as Array<Record<string, any>>)
+        : [];
+      const fbSig = `${promptText}|${excerpt.slice(0, 80)}|${recentSteps.length}`;
+      if (bodyHost.dataset.fallbackSig !== fbSig) {
+        bodyHost.dataset.fallbackSig = fbSig;
+        const pieces: string[] = [];
+        if (promptText) {
+          pieces.push(`<div class="ag-inline-prompt">${escapeHtml(promptText)}</div>`);
+        }
+        if (excerpt) {
+          pieces.push(
+            `<div class="ag-inline-fallback"><div class="ag-inline-fallback-meta">${escapeHtml(metaText || "Completed")}</div><div class="ag-inline-fallback-excerpt">${escapeHtml(excerpt)}</div></div>`
+          );
+        } else if (recentSteps.length > 0) {
+          const rows = recentSteps
+            .map((s) => `<div>• ${escapeHtml(String(s.summary || s.kind || ""))}</div>`)
+            .join("");
+          pieces.push(`<div class="ag-inline-fallback"><div class="ag-inline-fallback-meta">Recent activity</div>${rows}</div>`);
+        }
+        if (pieces.length > 0) {
+          bodyHost.innerHTML = pieces.join("");
+        }
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2642,7 +2796,7 @@ class CodexForgeApp {
     const msgSlot = el.querySelector<HTMLElement>('[data-slot="messages"]')!;
     const footSlot = el.querySelector<HTMLElement>('[data-slot="footer"]')!;
 
-    // 1. Right-aligned User Bubble (hidden inside compact inline card)
+    // 1. Right-aligned User Bubble (compact 2-line prompt preview inside inline card)
     if (turn.prompt && !compactInline) {
       const p = turn.prompt;
       const sig = `${p.key}`;
@@ -2653,6 +2807,15 @@ class CodexForgeApp {
         const isLong = text.length > 260 || text.split("\n").length > 4;
         const relTime = formatRelativeTime(p.tsMs, this.serverOffsetMs);
         promptSlot.innerHTML = `<div class="ag-user-turn" data-raw-text="${escapeHtml(text)}"><div class="ag-user-bubble ${isSteer ? "is-steer" : ""}">${isSteer ? `<div class="ag-user-tag">Steer</div>` : ""}<div class="ag-user-text ${isLong ? "ag-user-text-clamped" : ""}">${escapeHtml(text)}</div>${isLong ? `<button type="button" class="ag-user-expand-btn" data-toggle-prompt="1">Show full prompt</button>` : ""}</div><div class="ag-user-foot">${relTime ? `<span>${escapeHtml(relTime)}</span>` : ""}<button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy prompt">${icons.copy(12)}</button></div></div>`;
+      }
+    } else if (turn.prompt && compactInline) {
+      const p = turn.prompt;
+      const sig = `inline:${p.key}`;
+      if (promptSlot.dataset.sig !== sig) {
+        promptSlot.dataset.sig = sig;
+        const isSteer = p.kind === "steer";
+        const text = String(isSteer ? p.payload?.message || p.summary : p.payload?.prompt || "").trim();
+        promptSlot.innerHTML = text ? `<div class="ag-inline-prompt" title="${escapeHtml(text)}">${escapeHtml(text)}</div>` : "";
       }
     } else if (promptSlot.innerHTML) {
       promptSlot.innerHTML = "";
