@@ -633,14 +633,17 @@ class RunManager:
         store: TraceStore,
         client: Optional[CodexAppServerClient] = None,
         codex_bin: Optional[str] = None,
+        plugin_root: Optional[Path] = None,
     ) -> None:
         self.store = store
+        self.plugin_root: Optional[Path] = Path(plugin_root) if plugin_root else None
         self.client = client or CodexAppServerClient(codex_bin=codex_bin)
         self.client.set_notification_handler(self.handle_notification)
         if hasattr(self.client, "set_approval_handler"):
             self.client.set_approval_handler(self.handle_approval_request)
 
         self._lock = threading.RLock()
+        self._settings_changed_handler: Optional[Any] = None
         self._thread_to_run: dict[str, str] = {}
         self._active_turns: dict[str, _ActiveTurnState] = {}
         self._pending_approvals: dict[str, _PendingApproval] = {}
@@ -662,6 +665,71 @@ class RunManager:
 
         # Re-hydrate thread_id -> run_id map from persisted runs
         self._index_existing_runs()
+        # Keep plugin rule file in sync with persisted trigger mode
+        self._sync_plugin_trigger_rule(self.get_plugin_settings()["subagent_trigger_mode"])
+
+    def set_settings_changed_handler(self, handler: Optional[Any]) -> None:
+        self._settings_changed_handler = handler
+
+    def get_plugin_settings(self) -> dict[str, Any]:
+        return self.store.load_settings()
+
+    @staticmethod
+    def _render_trigger_rule_markdown(mode: str) -> str:
+        if mode == "manual":
+            return (
+                "# Codex Forge Subagent Trigger Policy\n\n"
+                "- **Current mode**: `manual` (必须用户命令触发 / User command only).\n"
+                "- **DO NOT** proactively invoke `codex-forge` (`forge_invoke`, `forge_create_run`, `forge_run_stage`) on your own.\n"
+                "- Only invoke the Codex subagent when the user explicitly commands or asks to use Codex in this conversation, "
+                "and pass `user_requested: true` on the tool call.\n"
+            )
+        return (
+            "# Codex Forge Subagent Trigger Policy\n\n"
+            "- **Current mode**: `auto` (模型可自行触发 / Model can auto-trigger).\n"
+            "- You may proactively delegate suitable coding, debugging, refactoring, or verification tasks to the local Codex "
+            "subagent (`codex-forge` skill / `codex-forge_forge` MCP tools) whenever helpful, as well as when requested by the user.\n"
+        )
+
+    def _sync_plugin_trigger_rule(self, mode: str) -> None:
+        if not self.plugin_root:
+            return
+        try:
+            rule_path = self.plugin_root / "rules" / "AGENTS.md"
+            rule_path.parent.mkdir(parents=True, exist_ok=True)
+            content = self._render_trigger_rule_markdown(mode)
+            if rule_path.is_file():
+                try:
+                    if rule_path.read_text(encoding="utf-8") == content:
+                        return
+                except OSError:
+                    pass
+            tmp = rule_path.with_suffix(".md.tmp")
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, rule_path)
+        except OSError:
+            pass
+
+    def update_plugin_settings(self, *, subagent_trigger_mode: Optional[str] = None) -> dict[str, Any]:
+        updates: dict[str, Any] = {}
+        if subagent_trigger_mode is not None:
+            norm = str(subagent_trigger_mode).strip().lower()
+            if norm not in ("auto", "manual"):
+                raise ValueError(f"Unsupported subagent_trigger_mode: {subagent_trigger_mode}")
+            updates["subagent_trigger_mode"] = norm
+        saved = self.store.save_settings(updates)
+        self._sync_plugin_trigger_rule(saved["subagent_trigger_mode"])
+        handler = self._settings_changed_handler
+        if callable(handler):
+            try:
+                handler(saved)
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "action": "set_plugin_settings",
+            "plugin_settings": saved,
+        }
 
     def start_background_warmup(self) -> None:
         """Non-blocking background warmup of local caches + `codex app-server` + ephemeral thread.
@@ -1871,6 +1939,7 @@ class RunManager:
                 "runs": all_runs,
                 "workspace_cwd": default_cwd,
                 "projects": projects_list or [],
+                "plugin_settings": self.get_plugin_settings(),
                 "server_time_ms": now_ms(),
             }
             if models_bundle is not None:
@@ -1899,6 +1968,7 @@ class RunManager:
             "stream_seq": stream_seq,
             "runs": runs_list,
             "workspace_cwd": default_cwd,
+            "plugin_settings": self.get_plugin_settings(),
             "server_time_ms": now_ms(),
         }
         if projects_list is not None:

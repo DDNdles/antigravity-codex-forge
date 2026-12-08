@@ -764,6 +764,117 @@ class CodexForgeTests(unittest.TestCase):
         ui_html.write_text("<html>v2-updated</html>", encoding="utf-8")
         self.assertEqual(mcp._load_ui_html(), "<html>v2-updated</html>")
 
+    def test_subagent_trigger_mode_settings_and_manual_guard(self) -> None:
+        plugin_root = Path(self.tmp.name) / "plugin_root"
+        plugin_root.mkdir(parents=True, exist_ok=True)
+        mgr = RunManager(self.store, client=self.client, plugin_root=plugin_root)
+        mcp = CodexForgeMcpServer(mgr, Path(__file__).resolve().parent.parent / "ui" / "dist" / "app.html")
+
+        notified: list[str] = []
+        mcp.set_notification_sender(lambda method, _params: notified.append(method))
+
+        # Default mode is auto; rule file synced on init
+        state0 = mgr.get_app_state()
+        self.assertEqual(state0["plugin_settings"]["subagent_trigger_mode"], "auto")
+        rule_path = plugin_root / "rules" / "AGENTS.md"
+        self.assertTrue(rule_path.is_file())
+        self.assertIn("`auto`", rule_path.read_text(encoding="utf-8"))
+
+        # Switch to manual via forge_app_user_action
+        upd = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_app_user_action",
+                    "arguments": {
+                        "action": "set_plugin_settings",
+                        "subagent_trigger_mode": "manual",
+                    },
+                },
+            }
+        )
+        self.assertIsNotNone(upd)
+        self.assertEqual(upd["result"]["structuredContent"]["plugin_settings"]["subagent_trigger_mode"], "manual")
+        self.assertIn("notifications/tools/list_changed", notified)
+        self.assertIn("`manual`", rule_path.read_text(encoding="utf-8"))
+
+        # tools/list reflects MANUAL ONLY & requires user_requested
+        tools_resp = mcp.handle_message({"jsonrpc": "2.0", "id": 102, "method": "tools/list", "params": {}})
+        tools_map = {t["name"]: t for t in tools_resp["result"]["tools"]}
+        self.assertIn("MANUAL ONLY", tools_map["forge_invoke"]["description"])
+        self.assertIn("user_requested", tools_map["forge_invoke"]["inputSchema"]["required"])
+
+        # Calling forge_invoke without user_requested=true is blocked in manual mode
+        blocked = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_invoke",
+                    "arguments": {"prompt": "Autonomous attempt", "cwd": str(self.work_dir)},
+                },
+            }
+        )
+        self.assertTrue(blocked["result"].get("isError"))
+        self.assertEqual(blocked["result"]["structuredContent"]["blocked_by_setting"], "subagent_trigger_mode")
+
+        # Calling forge_invoke WITH user_requested=true succeeds in manual mode
+        allowed = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_invoke",
+                    "arguments": {
+                        "prompt": "Explicit user request",
+                        "cwd": str(self.work_dir),
+                        "user_requested": True,
+                    },
+                },
+            }
+        )
+        self.assertFalse(allowed["result"].get("isError", False))
+        rid = allowed["result"]["structuredContent"]["run_id"]
+        self.assertTrue(rid)
+        mgr.wait_stage(rid, wait_sec=5.0)
+
+        # Persists across a fresh TraceStore instance on the same data_dir
+        store2 = TraceStore(self.data_dir)
+        self.assertEqual(store2.load_settings()["subagent_trigger_mode"], "manual")
+
+        # Switching back to auto removes manual block
+        mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_app_user_action",
+                    "arguments": {
+                        "action": "set_plugin_settings",
+                        "subagent_trigger_mode": "auto",
+                    },
+                },
+            }
+        )
+        self.assertIn("`auto`", rule_path.read_text(encoding="utf-8"))
+        auto_ok = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 106,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_create_run",
+                    "arguments": {"title": "Auto Mode Run", "cwd": str(self.work_dir)},
+                },
+            }
+        )
+        self.assertFalse(auto_ok["result"].get("isError", False))
+
 
 if __name__ == "__main__":
     unittest.main()

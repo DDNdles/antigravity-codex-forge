@@ -23,6 +23,7 @@ import type {
   PlanStep,
   RunMeta,
   RunSummary,
+  SubagentTriggerMode,
   TraceEvent,
 } from "./types";
 
@@ -586,7 +587,8 @@ class CodexForgeApp {
   private serverOffsetMs = 0;
 
   // Persistent UI state
-  private infoOpen = false;
+  private settingsOpen = false;
+  private subagentTriggerMode: SubagentTriggerMode = "auto";
   private sessionsMenuOpen = false;
   private hostLocale = typeof navigator !== "undefined" ? navigator.language || "zh-CN" : "zh-CN";
   private workspaceCwd = "";
@@ -633,7 +635,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.5" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.6" }, {});
     this.setupSdkHandlers();
   }
 
@@ -901,6 +903,12 @@ class CodexForgeApp {
     if (Array.isArray(data.codex_models)) this.codexModels = data.codex_models;
     if (data.codex_defaults && typeof data.codex_defaults === "object") this.codexDefaults = data.codex_defaults;
     if ("codex_usage" in data) this.codexUsage = data.codex_usage || null;
+    if (data.plugin_settings && typeof data.plugin_settings === "object") {
+      const m = String(data.plugin_settings.subagent_trigger_mode || "").toLowerCase();
+      if (m === "auto" || m === "manual") {
+        this.subagentTriggerMode = m;
+      }
+    }
     if (this.forceEmptyNewChat) {
       this.render();
       return;
@@ -975,7 +983,7 @@ class CodexForgeApp {
     this.ensurePanelShell();
     this.patchHeader();
     this.patchSessionsPopover();
-    this.patchInfoDrawer();
+    this.patchSettingsPopover();
     this.patchPanelTrajectory();
     this.patchPendingApprovals();
     this.patchComposer();
@@ -1079,11 +1087,8 @@ class CodexForgeApp {
     const turn0 = turns[0];
     const thisRoundRunning = this.isInlineRoundRunning();
 
-    // Auto-expand while THIS round is actively running, collapse cleanly once completed
-    // unless the user manually toggled this card.
-    if (!this.inlineUserToggled) {
-      this.inlineExpanded = thisRoundRunning;
-    }
+    // Stay collapsed by default in the main conversation even while running;
+    // only expand when the user explicitly clicks the inline row.
     accEl.classList.toggle("is-open", this.inlineExpanded);
     headBtn.setAttribute("aria-expanded", this.inlineExpanded ? "true" : "false");
 
@@ -1199,14 +1204,7 @@ class CodexForgeApp {
         <div class="ag-main">
           <header class="ag-header" id="ag-header"></header>
           <div class="ag-sessions-pop-host" id="ag-sessions-pop-host"></div>
-
-          <div class="ag-drawer-wrap" id="ag-info-wrap">
-            <div class="ag-accordion-body" id="ag-info-acc">
-              <div class="ag-accordion-inner">
-                <div class="ag-info-inner" id="ag-info-inner"></div>
-              </div>
-            </div>
-          </div>
+          <div class="ag-settings-pop-host" id="ag-settings-pop-host"></div>
 
           <div class="ag-trajectory-scroll" id="ag-scroll">
             <div class="ag-trajectory" id="ag-trajectory">
@@ -1289,6 +1287,11 @@ class CodexForgeApp {
         this.patchHeader();
         this.patchSessionsPopover();
       }
+      if (this.settingsOpen) {
+        this.settingsOpen = false;
+        this.patchHeader();
+        this.patchSettingsPopover();
+      }
       this.openMenu = this.openMenu === which ? "none" : which;
       this.modelSubmenuId = null;
       this.modelHoverId = null;
@@ -1311,6 +1314,11 @@ class CodexForgeApp {
           this.sessionsMenuOpen = false;
           this.patchHeader();
           this.patchSessionsPopover();
+        }
+        if (this.settingsOpen) {
+          this.settingsOpen = false;
+          this.patchHeader();
+          this.patchSettingsPopover();
         }
         if (this.projectMenuOpen) {
           this.projectMenuOpen = false;
@@ -1416,6 +1424,16 @@ class CodexForgeApp {
         this.sessionsMenuOpen = false;
         this.patchHeader();
         this.patchSessionsPopover();
+      }
+
+      if (
+        this.settingsOpen &&
+        !target.closest("#ag-settings-pop-host") &&
+        !target.closest("#ag-settings-toggle")
+      ) {
+        this.settingsOpen = false;
+        this.patchHeader();
+        this.patchSettingsPopover();
       }
 
       if (
@@ -1613,6 +1631,10 @@ class CodexForgeApp {
 
       if (target.closest("#ag-sessions-trigger")) {
         this.sessionsMenuOpen = !this.sessionsMenuOpen;
+        if (this.sessionsMenuOpen && this.settingsOpen) {
+          this.settingsOpen = false;
+          this.patchSettingsPopover();
+        }
         if (this.sessionsMenuOpen && this.openMenu !== "none") {
           this.openMenu = "none";
           this.modelSubmenuId = null;
@@ -1624,10 +1646,28 @@ class CodexForgeApp {
         return;
       }
 
-      if (target.closest("#ag-info-toggle")) {
-        this.infoOpen = !this.infoOpen;
+      if (target.closest("#ag-settings-toggle")) {
+        this.settingsOpen = !this.settingsOpen;
+        if (this.settingsOpen && this.sessionsMenuOpen) {
+          this.sessionsMenuOpen = false;
+          this.patchSessionsPopover();
+        }
+        if (this.settingsOpen && this.openMenu !== "none") {
+          this.openMenu = "none";
+          this.modelSubmenuId = null;
+          this.renderPopover();
+        }
         this.patchHeader();
-        this.patchInfoDrawer();
+        this.patchSettingsPopover();
+        return;
+      }
+
+      const triggerOpt = target.closest<HTMLElement>("[data-subagent-trigger-mode]");
+      if (triggerOpt) {
+        const mode = triggerOpt.dataset.subagentTriggerMode;
+        if (mode === "auto" || mode === "manual") {
+          void this.setSubagentTriggerMode(mode);
+        }
         return;
       }
     });
@@ -2518,9 +2558,11 @@ class CodexForgeApp {
     const hdr = document.getElementById("ag-header");
     if (!hdr) return;
 
+    const isZh = /^zh/i.test(this.hostLocale || "");
+    const settingsTitle = isZh ? "设置" : "Settings";
     const count = this.runs.length;
     if (!this.run) {
-      const sig = `empty|${this.sessionsMenuOpen ? 1 : 0}|${count}`;
+      const sig = `empty|${this.sessionsMenuOpen ? 1 : 0}|${this.settingsOpen ? 1 : 0}|${count}|${isZh ? "zh" : "en"}`;
       if (hdr.dataset.sig === sig) return;
       hdr.dataset.sig = sig;
       hdr.innerHTML = `
@@ -2530,6 +2572,9 @@ class CodexForgeApp {
             ${count > 0 ? `<span class="ag-subagents-count">${count}</span>` : ""}
             <span class="ag-session-trigger-chev">${icons.chevronDown(14)}</span>
           </button>
+        </div>
+        <div class="ag-header-actions">
+          <button type="button" class="ag-icon-btn ${this.settingsOpen ? "is-active" : ""}" id="ag-settings-toggle" aria-expanded="${this.settingsOpen}" aria-haspopup="menu" title="${settingsTitle}" aria-label="${settingsTitle}">${icons.settings(15)}</button>
         </div>`;
       return;
     }
@@ -2539,7 +2584,7 @@ class CodexForgeApp {
     const nowServer = Date.now() + this.serverOffsetMs;
     const elapsed = r.turn_started_at_ms && isRunning ? formatWorkedDuration(nowServer - r.turn_started_at_ms) : "";
 
-    const sig = `${r.run_id}|${r.title}|${r.status}|${r.active_focus}|${this.infoOpen}|${this.sessionsMenuOpen ? 1 : 0}|${count}`;
+    const sig = `${r.run_id}|${r.title}|${r.status}|${r.active_focus}|${this.settingsOpen ? 1 : 0}|${this.sessionsMenuOpen ? 1 : 0}|${count}|${isZh ? "zh" : "en"}`;
     if (hdr.dataset.sig === sig) return;
     hdr.dataset.sig = sig;
 
@@ -2556,31 +2601,76 @@ class CodexForgeApp {
         }
       </div>
       <div class="ag-header-actions">
-        <button type="button" class="ag-icon-btn ${this.infoOpen ? "is-active" : ""}" id="ag-info-toggle" title="Session details">${icons.info(14)}</button>
+        <button type="button" class="ag-icon-btn ${this.settingsOpen ? "is-active" : ""}" id="ag-settings-toggle" aria-expanded="${this.settingsOpen}" aria-haspopup="menu" title="${settingsTitle}" aria-label="${settingsTitle}">${icons.settings(15)}</button>
       </div>`;
   }
 
-  private patchInfoDrawer(): void {
-    const wrap = document.getElementById("ag-info-wrap");
-    const acc = document.getElementById("ag-info-acc");
-    const inner = document.getElementById("ag-info-inner");
-    if (!wrap || !acc || !inner) return;
-    const isOpen = this.infoOpen && Boolean(this.run);
-    acc.classList.toggle("is-open", isOpen);
-    wrap.classList.toggle("has-open", isOpen);
-    if (!isOpen || !this.run) return;
+  private patchSettingsPopover(): void {
+    const host = document.getElementById("ag-settings-pop-host");
+    if (!host) return;
+    if (!this.settingsOpen) {
+      if (host.innerHTML) {
+        host.innerHTML = "";
+        host.dataset.sig = "";
+      }
+      return;
+    }
 
-    const r = this.run;
-    const tokStr = formatTokens(r.token_usage?.total_tokens);
-    const html = `
-      <span class="ag-info-kv"><span class="ag-info-k">Thread</span><span class="ag-info-v">${escapeHtml(r.thread_id ? r.thread_id.slice(0, 14) : "pending")}</span></span>
-      ${r.model ? `<span class="ag-info-kv"><span class="ag-info-k">Model</span><span class="ag-info-v">${escapeHtml(r.model)}</span></span>` : ""}
-      <span class="ag-info-kv"><span class="ag-info-k">Sandbox</span><span class="ag-info-v">${escapeHtml(r.sandbox)}</span></span>
-      ${tokStr ? `<span class="ag-info-kv"><span class="ag-info-k">Tokens</span><span class="ag-info-v">${tokStr}</span></span>` : ""}
-      <span class="ag-info-kv"><span class="ag-info-k">Workspace</span><span class="ag-info-v">${escapeHtml(r.cwd)}</span></span>`;
-    if (inner.dataset.sig !== html) {
-      inner.dataset.sig = html;
-      inner.innerHTML = html;
+    const isZh = /^zh/i.test(this.hostLocale || "");
+    const title = isZh ? "Codex 子代理使用模式" : "Codex Subagent Mode";
+    const autoLabel = isZh ? "模型可自行触发" : "Model can auto-trigger";
+    const manualLabel = isZh ? "必须用户命令触发" : "User command only";
+    const mode = this.subagentTriggerMode;
+    const sig = `${isZh ? "zh" : "en"}|${mode}`;
+    if (host.dataset.sig === sig) return;
+    host.dataset.sig = sig;
+
+    host.innerHTML = `
+      <div class="ag-popover ag-pop-settings" role="menu" aria-label="${escapeHtml(title)}">
+        <div class="ag-settings-section-title">${escapeHtml(title)}</div>
+        <button type="button" class="ag-settings-opt ${mode === "auto" ? "is-selected" : ""}" role="menuitemradio" aria-checked="${mode === "auto"}" data-subagent-trigger-mode="auto">
+          <span class="ag-settings-opt-label">${escapeHtml(autoLabel)}</span>
+          <span class="ag-settings-opt-check">${mode === "auto" ? icons.check(14) : ""}</span>
+        </button>
+        <button type="button" class="ag-settings-opt ${mode === "manual" ? "is-selected" : ""}" role="menuitemradio" aria-checked="${mode === "manual"}" data-subagent-trigger-mode="manual">
+          <span class="ag-settings-opt-label">${escapeHtml(manualLabel)}</span>
+          <span class="ag-settings-opt-check">${mode === "manual" ? icons.check(14) : ""}</span>
+        </button>
+      </div>`;
+  }
+
+  private async setSubagentTriggerMode(mode: SubagentTriggerMode): Promise<void> {
+    const prev = this.subagentTriggerMode;
+    this.subagentTriggerMode = mode;
+    this.patchSettingsPopover();
+    const isZh = /^zh/i.test(this.hostLocale || "");
+    try {
+      const resp = await this.app.callServerTool({
+        name: "forge_app_user_action",
+        arguments: {
+          action: "set_plugin_settings",
+          subagent_trigger_mode: mode,
+        },
+      });
+      const sc = extractStructured(resp);
+      const savedMode = String(sc?.plugin_settings?.subagent_trigger_mode || mode);
+      if (savedMode === "auto" || savedMode === "manual") {
+        this.subagentTriggerMode = savedMode;
+      }
+      this.patchSettingsPopover();
+      this.showToast(
+        isZh
+          ? this.subagentTriggerMode === "manual"
+            ? "已切换：必须用户命令触发"
+            : "已切换：模型可自行触发"
+          : this.subagentTriggerMode === "manual"
+            ? "Codex mode: User command only"
+            : "Codex mode: Model can auto-trigger"
+      );
+    } catch (err) {
+      this.subagentTriggerMode = prev;
+      this.patchSettingsPopover();
+      this.showToast(`Failed to save setting: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

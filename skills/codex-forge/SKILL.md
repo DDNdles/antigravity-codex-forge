@@ -21,6 +21,9 @@ Use local `codex app-server --stdio` through the `codex-forge_forge` MCP App ser
 
 ## Standard Subagent Workflow (Reactive Background Wakeup)
 
+0. **Respect Trigger Mode**:
+   - Check the active `Codex Forge Subagent Trigger Policy` rule (and tool schema). In **`auto`** mode (`模型可自行触发`), you may delegate suitable coding tasks proactively; in **`manual`** mode (`必须用户命令触发`), **never** invoke Codex on your own — only invoke when the user explicitly commands or asks to use Codex, and pass `user_requested=true`.
+
 1. **Launch Codex asynchronously**:
    - Call **`forge_invoke(prompt, cwd, title)`**. Omit `model`, `reasoning_effort`, `sandbox`, and `approval_policy` unless the user specifies overrides so the subagent inherits `~/.codex/config.toml` or live panel settings.
    - `forge_invoke` returns immediately with `run_id` and `wait_command` (no blocking).

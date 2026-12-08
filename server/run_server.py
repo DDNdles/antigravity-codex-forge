@@ -121,15 +121,70 @@ class CodexForgeMcpServer:
         self._ui_html_cache_lock = threading.Lock()
         self._ui_html_cache_sig: Optional[tuple[str, int, int]] = None
         self._ui_html_cache_text: Optional[str] = None
+        self._notification_sender: Optional[Any] = None
         self._tool_defs = self._build_tool_definitions()
+        if hasattr(self.manager, "set_settings_changed_handler"):
+            self.manager.set_settings_changed_handler(self._on_settings_changed)
+
+    def set_notification_sender(self, sender: Optional[Any]) -> None:
+        self._notification_sender = sender
+
+    def _on_settings_changed(self, _settings: dict[str, Any]) -> None:
+        self._tool_defs = self._build_tool_definitions()
+        sender = self._notification_sender
+        if callable(sender):
+            try:
+                sender("notifications/tools/list_changed", None)
+            except Exception:
+                pass
+
+    def _trigger_mode(self) -> str:
+        try:
+            return str(self.manager.get_plugin_settings().get("subagent_trigger_mode") or "auto")
+        except Exception:
+            return "auto"
+
+    def _manual_mode_block_response(self, tool_name: str) -> Optional[dict[str, Any]]:
+        if self._trigger_mode() != "manual":
+            return None
+        msg = (
+            f"Blocked `{tool_name}`: Codex subagent trigger mode is set to MANUAL ONLY "
+            "(必须用户命令触发). Do NOT invoke Codex proactively on your own. "
+            "Only call this tool when the user explicitly asks to use Codex, and pass `user_requested: true`."
+        )
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": msg}],
+            "structuredContent": {
+                "isError": True,
+                "blocked_by_setting": "subagent_trigger_mode",
+                "subagent_trigger_mode": "manual",
+                "error": msg,
+            },
+        }
 
     def _build_tool_definitions(self) -> list[dict[str, Any]]:
+        manual = self._trigger_mode() == "manual"
+        trigger_prefix = (
+            "[Trigger Mode: MANUAL ONLY — DO NOT invoke proactively. ONLY call when the user explicitly "
+            "asks to use Codex / codex-forge, and pass `user_requested: true`.] "
+            if manual
+            else "[Trigger Mode: AUTO — model may proactively delegate suitable coding/debugging/verification tasks to Codex.] "
+        )
+        user_req_prop = {
+            "type": "boolean",
+            "description": (
+                "Required in MANUAL trigger mode (`必须用户命令触发`): set true ONLY when the user explicitly "
+                "commanded or asked to invoke Codex in this conversation."
+            ),
+        }
         return [
             {
                 "name": "forge_invoke",
                 "title": "Invoke or Message Codex Subagent",
                 "description": (
-                    "Default Antigravity native subagent tool backed by local Codex (`codex app-server --stdio`). "
+                    trigger_prefix
+                    + "Default Antigravity native subagent tool backed by local Codex (`codex app-server --stdio`). "
                     "Omit `run_id` to launch a fresh persistent Codex subagent for a task; pass an existing `run_id` "
                     "to send a follow-up message on the exact same persistent `thread_id` (like `send_message`). "
                     "Dispatches immediately in the background (like `invoke_subagent`) and returns `run_id` plus a "
@@ -144,6 +199,7 @@ class CodexForgeMcpServer:
                             "type": "string",
                             "description": "Clear task prompt or follow-up message for the Codex subagent.",
                         },
+                        "user_requested": user_req_prop,
                         "run_id": {
                             "type": "string",
                             "description": "Optional existing run_id to continue on the same persistent thread_id. Omit to spawn a new Codex subagent.",
@@ -172,7 +228,7 @@ class CodexForgeMcpServer:
                             "description": "Optional Codex approval policy override.",
                         },
                     },
-                    "required": ["prompt"],
+                    "required": ["prompt", "user_requested"] if manual else ["prompt"],
                 },
                 "_meta": INLINE_UI_META,
             },
@@ -180,7 +236,8 @@ class CodexForgeMcpServer:
                 "name": "forge_create_run",
                 "title": "Create Codex Subagent / Review Preset Run",
                 "description": (
-                    "Create a new Codex subagent session (`mode='subagent'`, default) or an opt-in multi-stage "
+                    trigger_prefix
+                    + "Create a new Codex subagent session (`mode='subagent'`, default) or an opt-in multi-stage "
                     "10-point deduction review run (`mode='review_preset'` with milestones and target_score). "
                     "For standard subagent delegation, prefer `forge_invoke` directly."
                 ),
@@ -189,6 +246,7 @@ class CodexForgeMcpServer:
                     "properties": {
                         "title": {"type": "string", "description": "Short task or subagent title."},
                         "cwd": {"type": "string", "description": "Absolute workspace directory for Codex execution."},
+                        "user_requested": user_req_prop,
                         "goal": {"type": "string", "description": "Optional task specification or acceptance goal.", "default": ""},
                         "mode": {
                             "type": "string",
@@ -240,7 +298,7 @@ class CodexForgeMcpServer:
                             "default": False,
                         },
                     },
-                    "required": ["title", "cwd"],
+                    "required": ["title", "cwd", "user_requested"] if manual else ["title", "cwd"],
                 },
                 "_meta": INLINE_UI_META,
             },
@@ -266,7 +324,8 @@ class CodexForgeMcpServer:
                 "name": "forge_run_stage",
                 "title": "Run Codex Stage",
                 "description": (
-                    "Dispatch a stage prompt (or revision feedback) asynchronously onto the run's persistent Codex thread_id. "
+                    trigger_prefix
+                    + "Dispatch a stage prompt (or revision feedback) asynchronously onto the run's persistent Codex thread_id. "
                     "Never resets the thread. Returns immediately with `wait_command`: execute via `run_command` "
                     "(WaitMsBeforeAsync=10000) and end your turn to be woken up automatically with the Verification Receipt."
                 ),
@@ -276,6 +335,7 @@ class CodexForgeMcpServer:
                         "run_id": {"type": "string"},
                         "stage_id": {"type": "string", "description": "Optional target stage ID (defaults to active stage, e.g. stage-1)."},
                         "prompt": {"type": "string", "description": "Prompt or follow-up instruction for Codex."},
+                        "user_requested": user_req_prop,
                         "model": {"type": "string", "description": "Optional model override for this turn."},
                         "reasoning_effort": {
                             "type": "string",
@@ -287,7 +347,7 @@ class CodexForgeMcpServer:
                             "description": "Optional sandbox override for this turn.",
                         },
                     },
-                    "required": ["run_id", "prompt"],
+                    "required": ["run_id", "prompt", "user_requested"] if manual else ["run_id", "prompt"],
                 },
                 "_meta": INLINE_UI_META,
             },
@@ -451,6 +511,7 @@ class CodexForgeMcpServer:
                                 "chat",
                                 "new_chat",
                                 "set_config",
+                                "set_plugin_settings",
                                 "refresh_models",
                                 "refresh_usage",
                                 "approve_request",
@@ -464,6 +525,10 @@ class CodexForgeMcpServer:
                         "reasoning_effort": {"type": "string"},
                         "sandbox": {"type": "string"},
                         "approval_policy": {"type": "string"},
+                        "subagent_trigger_mode": {
+                            "type": "string",
+                            "enum": ["auto", "manual"],
+                        },
                     },
                     "required": ["action"],
                 },
@@ -496,7 +561,7 @@ class CodexForgeMcpServer:
                     {
                         "protocolVersion": proto,
                         "capabilities": {
-                            "tools": {"listChanged": False},
+                            "tools": {"listChanged": True},
                             "resources": {"subscribe": False, "listChanged": False},
                         },
                         "serverInfo": {
@@ -593,6 +658,10 @@ class CodexForgeMcpServer:
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "forge_invoke":
+            if not bool(args.get("user_requested")):
+                blocked = self._manual_mode_block_response(name)
+                if blocked is not None:
+                    return blocked
             res = self.manager.invoke_subagent(
                 prompt=str(args["prompt"]),
                 run_id=str(args.get("run_id") or ""),
@@ -621,6 +690,10 @@ class CodexForgeMcpServer:
             }
 
         if name == "forge_create_run":
+            if not bool(args.get("user_requested")):
+                blocked = self._manual_mode_block_response(name)
+                if blocked is not None:
+                    return blocked
             meta = self.manager.create_run(
                 title=str(args.get("title") or "Codex Subagent"),
                 cwd=str(args.get("cwd") or os.getcwd()),
@@ -682,6 +755,10 @@ class CodexForgeMcpServer:
             }
 
         if name == "forge_run_stage":
+            if not bool(args.get("user_requested")):
+                blocked = self._manual_mode_block_response(name)
+                if blocked is not None:
+                    return blocked
             res = self.manager.run_stage(
                 run_id=str(args["run_id"]),
                 stage_id=str(args.get("stage_id") or ""),
@@ -867,6 +944,10 @@ class CodexForgeMcpServer:
                     sandbox=args.get("sandbox"),
                     approval_policy=args.get("approval_policy"),
                 )
+            elif act == "set_plugin_settings":
+                res = self.manager.update_plugin_settings(
+                    subagent_trigger_mode=args.get("subagent_trigger_mode"),
+                )
             elif act in ("approve_request", "deny_request"):
                 res = self.manager.resolve_approval(
                     approval_id=str(args.get("approval_id") or ""),
@@ -925,6 +1006,16 @@ class StdioMcpTransport:
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=24, thread_name_prefix="forge-mcp"
         )
+        self.server.set_notification_sender(self.send_notification)
+
+    def send_notification(self, method: str, params: Optional[dict[str, Any]] = None) -> None:
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        try:
+            self._write_payload(payload, self._framing_mode)
+        except Exception:
+            pass
 
     def _write_payload(self, payload: Any, mode: str) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1028,7 +1119,8 @@ def main() -> None:
     args = parser.parse_args()
 
     store = TraceStore(args.data_dir)
-    manager = RunManager(store=store, codex_bin=args.codex_bin)
+    plugin_root = Path(__file__).resolve().parent.parent
+    manager = RunManager(store=store, codex_bin=args.codex_bin, plugin_root=plugin_root)
     mcp_server = CodexForgeMcpServer(manager=manager, ui_html_path=Path(args.ui_html))
     transport = StdioMcpTransport(mcp_server)
     manager.start_background_warmup()

@@ -215,6 +215,12 @@ export interface PendingApproval {
   created_at_ms: number;
 }
 
+export type SubagentTriggerMode = "auto" | "manual";
+
+export interface PluginSettings {
+  subagent_trigger_mode: SubagentTriggerMode;
+}
+
 export interface AppStatePayload {
   has_run: boolean;
   run: RunMeta | null;
@@ -229,6 +235,7 @@ export interface AppStatePayload {
   codex_models?: CodexRegisteredModel[] | null;
   codex_defaults?: CodexDefaults | null;
   codex_usage?: CodexUsage | null;
+  plugin_settings?: PluginSettings | null;
   server_time_ms: number;
   view_mode?: "inline" | "panel";
 }

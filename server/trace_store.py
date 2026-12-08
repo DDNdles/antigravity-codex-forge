@@ -153,6 +153,55 @@ class TraceStore:
         self._live_order: dict[str, list[str]] = {}
         self._stream_seq: dict[str, int] = {}
         self._global_seq: int = 0
+        self._settings_cache: Optional[dict[str, Any]] = None
+
+    # ------------------------------------------------------------------
+    # Plugin Settings Persistence
+    # ------------------------------------------------------------------
+
+    def settings_path(self) -> Path:
+        return self.data_dir / "settings.json"
+
+    @staticmethod
+    def _normalize_settings(raw: Any) -> dict[str, Any]:
+        mode = "auto"
+        if isinstance(raw, dict):
+            val = str(raw.get("subagent_trigger_mode") or "").strip().lower()
+            if val in ("auto", "manual"):
+                mode = val
+        return {
+            "subagent_trigger_mode": mode,
+        }
+
+    def load_settings(self) -> dict[str, Any]:
+        with self._lock:
+            if self._settings_cache is not None:
+                return dict(self._settings_cache)
+            sp = self.settings_path()
+            data: Any = {}
+            if sp.is_file():
+                try:
+                    data = json.loads(sp.read_text(encoding="utf-8"))
+                except Exception:
+                    data = {}
+            normalized = self._normalize_settings(data)
+            self._settings_cache = normalized
+            return dict(normalized)
+
+    def save_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            current = self.load_settings()
+            merged = dict(current)
+            if isinstance(updates, dict):
+                for k, v in updates.items():
+                    if v is not None:
+                        merged[k] = v
+            normalized = self._normalize_settings(merged)
+            self._settings_cache = normalized
+            _atomic_write_json(self.settings_path(), normalized)
+            self._global_seq += 1
+            self._change_cond.notify_all()
+            return dict(normalized)
 
     # ------------------------------------------------------------------
     # Paths & Run Metadata

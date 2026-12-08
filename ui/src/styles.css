@@ -338,11 +338,13 @@ kbd,
 samp,
 pre,
 .ag-code-pre,
+.ag-code-pre code,
 .ag-term-pre,
 .ag-diff-view,
 .ag-inline-code,
 .ag-approval-detail,
 .ag-proj-custom-input {
+  font-family: var(--ag-font-mono);
   font-weight: 400;
 }
 
@@ -738,6 +740,77 @@ button:focus:not(:focus-visible) {
   padding: 6px;
   gap: 4px;
   animation: agPopDown 120ms var(--ag-ease-out);
+}
+
+.ag-settings-pop-host {
+  position: absolute;
+  top: 38px;
+  left: 8px;
+  right: 8px;
+  z-index: 36;
+  pointer-events: none;
+}
+
+.ag-popover.ag-pop-settings {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: auto;
+  bottom: auto;
+  width: min(272px, calc(100vw - 16px));
+  padding: 6px;
+  gap: 2px;
+  pointer-events: auto;
+  animation: agPopDown 120ms var(--ag-ease-out);
+}
+
+.ag-settings-section-title {
+  padding: 5px 8px 4px;
+  font-size: var(--ag-text-sm);
+  font-weight: var(--ag-weight-medium);
+  color: var(--ag-muted-fg);
+}
+
+.ag-settings-opt {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 8px;
+  border-radius: var(--ag-radius-lg);
+  text-align: left;
+  color: var(--ag-fg);
+  transition: background-color var(--ag-duration) var(--ag-ease);
+}
+
+.ag-settings-opt:hover {
+  background: var(--ag-hover);
+}
+
+.ag-settings-opt.is-selected {
+  background: var(--ag-muted);
+}
+
+.ag-settings-opt-label {
+  font-size: var(--ag-text-compact);
+  font-weight: var(--ag-weight-normal);
+  line-height: 18px;
+  color: var(--ag-fg);
+}
+
+.ag-settings-opt.is-selected .ag-settings-opt-label {
+  font-weight: var(--ag-weight-medium);
+}
+
+.ag-settings-opt-check {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--ag-primary);
 }
 
 @keyframes agPopDown {
@@ -1968,6 +2041,12 @@ button:focus:not(:focus-visible) {
   word-break: break-word;
   overflow-wrap: break-word;
   overflow: hidden;
+}
+.ag-code-pre code {
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-weight: inherit;
 }
 
 .ag-syn-kw {
