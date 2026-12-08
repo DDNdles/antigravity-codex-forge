@@ -52,7 +52,7 @@
 | **Continuidad del hilo** | Se reinicia en cada llamada | Reanudación manual | **Misma `thread_id` persistente entre turnos** |
 | **Control en ejecución** | Ninguno | Reinicio con Ctrl+C | **`turn/steer` en vivo + `turn/interrupt` inmediato** |
 | **Modelo y permisos** | Editar archivos de configuración a mano | Flags de CLI | **Tarjetas nativas para modelos Codex, esfuerzo y permisos** |
-| **Tareas largas y contexto** | Timeouts MCP / volcado de logs | Copiar y pegar a mano | **Relevo con `forge_wait_stage` + recibo de verificación + trace bajo demanda** |
+| **Tareas largas y contexto** | Timeouts MCP / volcado de logs | Copiar y pegar a mano | **Despertar reactivo en segundo plano + recibo de verificación + trace bajo demanda** |
 
 - **Subagente nativo por defecto**: `forge_invoke` replica el comportamiento de `invoke_subagent` / `send_message` de Antigravity — omite `run_id` para iniciar un nuevo subagente persistente o pasa un `run_id` existente para continuar el mismo hilo. Los turnos finalizan limpiamente como `completed`, sin entrevistas forzadas ni paneles de puntuación.
 - **Selector de sesiones en cabecera y sincronización de proyectos**: Haz clic en `Codex Forge ⌄` para cambiar o crear sesiones persistentes sin barra lateral anidada; la pantalla de inicio lee tus proyectos reales de Antigravity desde `~/.gemini/config/projects/*.json` con búsqueda instantánea.
@@ -119,7 +119,6 @@ Todas las herramientas se exponen en el servidor MCP `codex-forge_forge` (junto 
 | --- | --- | --- |
 | `forge_invoke` | **Entrada principal**: invocar o continuar Codex | Omite `run_id` para nuevo subagente; pásalo para seguir en la misma `thread_id` |
 | `forge_open_panel` | Abrir o refrescar el panel lateral | Expone el punto de entrada `aux_pane` para streaming y chat directo |
-| `forge_wait_stage` | Continuación anti-timeout | Reanuda la espera cuando un turno largo devuelve `status: "running"` |
 | `forge_steer` | Desvío o interrupción en vivo | Envía correcciones `turn/steer` o detención inmediata `turn/interrupt` |
 | `forge_search_trace` | Búsqueda bajo demanda en el trace | Filtra eventos persistidos por regex, tipo o `only_errors` |
 | `forge_read_trace` | Lectura paginada de logs y diffs | Inspecciona salidas completas o unified diffs por `event_id` / `file_path` |

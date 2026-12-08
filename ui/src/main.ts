@@ -622,6 +622,7 @@ class CodexForgeApp {
   private inlineShellMounted = false;
   private explicitPanelMode = false;
   private delegatedBound = false;
+  private receivedInitialState = false;
 
   // Long-poll & clock timers
   private pollTimer: number | null = null;
@@ -632,7 +633,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.4" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.5" }, {});
     this.setupSdkHandlers();
   }
 
@@ -686,17 +687,39 @@ class CodexForgeApp {
         if (!this.activeRunId && this.run.run_id) this.activeRunId = this.run.run_id;
       }
       if (Array.isArray(sc.runs)) this.runs = sc.runs;
+      if (Array.isArray(sc.projects)) this.antigravityProjects = sc.projects;
+      if (typeof sc.workspace_cwd === "string" && sc.workspace_cwd.trim()) {
+        this.workspaceCwd = sc.workspace_cwd.trim();
+      }
       if (Array.isArray(sc.codex_models)) this.codexModels = sc.codex_models;
       if (sc.codex_defaults && typeof sc.codex_defaults === "object") this.codexDefaults = sc.codex_defaults;
       if ("codex_usage" in sc) this.codexUsage = (sc.codex_usage as CodexUsage | null) || null;
       if (Array.isArray(sc.events)) this.mergeEvents(sc.events);
       if (Array.isArray(sc.live_items)) this.liveItems = sc.live_items;
+      if (Array.isArray(sc.pending_approvals)) this.pendingApprovals = sc.pending_approvals;
       if (typeof sc.latest_seq === "number") this.latestSeq = Math.max(this.latestSeq, sc.latest_seq);
       if (typeof sc.stream_seq === "number") this.lastStreamSeq = sc.stream_seq;
       if (typeof sc.server_time_ms === "number") this.serverOffsetMs = sc.server_time_ms - Date.now();
 
+      const hasCompletePanelState =
+        sc.view_mode === "panel" && ("has_run" in sc || Array.isArray(sc.runs));
+      if (hasCompletePanelState || sc.run) {
+        this.receivedInitialState = true;
+      }
+
       this.render();
-      void this.pollNow(true, 0);
+      if (hasCompletePanelState) {
+        // forge_open_panel already delivered the full state snapshot; go straight to incremental long-poll
+        this.scheduleNextPoll();
+      } else if (this.mode === "inline") {
+        if (this.isInlineRoundRunning() || this.events.length === 0) {
+          void this.pollNow(false, 0);
+        } else {
+          this.scheduleNextPoll();
+        }
+      } else {
+        void this.pollNow(true, 0);
+      }
     };
 
     this.app.ontoolcancelled = () => {
@@ -754,8 +777,10 @@ class CodexForgeApp {
       document.documentElement.classList.toggle("dark", Boolean(dark));
     }
 
-    this.render();
-    await this.pollNow(true, 0);
+    if (!this.receivedInitialState) {
+      this.render();
+      await this.pollNow(this.mode === "panel", 0);
+    }
     this.startClockLoop();
   }
 
@@ -837,7 +862,9 @@ class CodexForgeApp {
     const epoch = this.pollEpoch;
     try {
       if (this.forceEmptyNewChat && !includeRuns) return;
-      const needRuns = includeRuns || this.isGlobalSurface || this.sessionsMenuOpen || this.runs.length === 0;
+      const needRuns =
+        this.mode === "panel" &&
+        (includeRuns || this.isGlobalSurface || this.sessionsMenuOpen || this.runs.length === 0);
       const resp = await this.app.callServerTool({
         name: "forge_app_state",
         arguments: {
@@ -860,6 +887,7 @@ class CodexForgeApp {
   }
 
   private applyStatePayload(data: AppStatePayload): void {
+    this.receivedInitialState = true;
     if (typeof data.server_time_ms === "number") {
       this.serverOffsetMs = data.server_time_ms - Date.now();
     }

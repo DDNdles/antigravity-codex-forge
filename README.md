@@ -52,7 +52,7 @@
 | **会话连续性** | 每次重新开线程 | 需手工切回会话 | **永久复用同一 `thread_id`，无缝多轮续聊** |
 | **中途干预** | 不可打断或纠偏 | 只能 Ctrl+C 重来 | **原生 `turn/steer` 实时纠偏 + `turn/interrupt` 中止** |
 | **模型与权限切换** | 需手工改配置文件 | 命令行传参 | **底部原生卡片实时切 Codex 注册模型 / 思考强度 / 沙箱权限** |
-| **防超时与上下文控制** | 长任务直接 MCP 超时 | 手工复制日志 | **`forge_wait_stage` 接力 + 客观验收回执 + 按需查 Trace** |
+| **防超时与上下文控制** | 长任务直接 MCP 超时 | 手工复制日志 | **异步后台响应式唤醒 + 客观验收回执 + 按需查 Trace** |
 
 - **默认原生子代理模式**：通过 `forge_invoke` 直接拉起或续聊 Codex 子代理（与 Antigravity 原生 `invoke_subagent` / `send_message` 行为一致），回合结束自动置为 `completed`，不做强制访谈、不强拆阶段、不强加评分。
 - **顶部会话切换与 Antigravity 项目同步**：点击左上角 `Codex Forge ⌄` 下拉卡片即可切换或新建持久子代理会话（无冗余嵌套侧边栏）；空白首页自动读取 `~/.gemini/config/projects/*.json` 中的 Antigravity 本地项目，支持搜索、一键切换或脱离项目工作。
@@ -121,7 +121,6 @@ npm run build
 | --- | --- | --- |
 | `forge_invoke` | **默认主入口**：拉起或续聊 Codex 子代理 | 不传 `run_id` 启动新子代理；传入已有 `run_id` 复用同一持久化 `thread_id` |
 | `forge_open_panel` | 打开或刷新右侧实时流式面板 | 绑定 `aux_pane` 入口，实时流式渲染思考、命令、Diff 与底部交互 |
-| `forge_wait_stage` | 长任务抗超时接力等待 | 当单轮执行超过 `wait_sec`（默认 120s）返回 `running` 时持续续等 |
 | `forge_steer` | 运行中实时纠偏 / 中止 | 向活跃回合注入 `turn/steer` 指令或执行 `turn/interrupt` |
 | `forge_search_trace` | 按需搜索持久化轨迹 | 按关键字/正则、事件类型或 `only_errors` 精准定位日志 |
 | `forge_read_trace` | 按需分页读取单条日志或 Diff | 按 `event_id` 或 `file_path` 读取完整输出与统一 Diff |
@@ -149,7 +148,7 @@ server/run_server.py (线程池并发 SEP-1865 MCP App Stdio 服务)
    └──► ui/dist/app.html            ──► 右侧 aux_pane 1:1 原生流式子代理 UI (60fps 增量渲染)
 ```
 
-- **并发无阻塞**：`run_server.py` 使用 `ThreadPoolExecutor` 并发派发 JSON-RPC 请求，保证 `forge_invoke` / `forge_wait_stage` 阻塞等待时，UI 的长轮询（`forge_app_state`）与用户的中途纠偏（`forge_app_user_action`）始终瞬时响应。
+- **并发无阻塞**：`run_server.py` 使用 `ThreadPoolExecutor` 并发派发 JSON-RPC 请求，`forge_invoke` / `forge_run_stage` 异步派发后由轻量 `wait_run.py` 后台唤醒，保证 UI 的长轮询（`forge_app_state`）与用户的中途纠偏（`forge_app_user_action`）始终瞬时响应。
 - **数据隔离**：运行时轨迹落盘至 Antigravity 自动分配的 `${PLUGIN_DATA}` 目录，与仓库源码彻底分离。
 
 <img alt="05" src=".github/assets/route-05.svg" width="100%" />

@@ -31,6 +31,7 @@ if __package__ in (None, ""):
 from server import VERSION
 from server.run_manager import RunManager
 from server.trace_store import TraceStore
+from server.wait_run import format_receipt_markdown
 
 APP_URI = "ui://codex-forge/app.html"
 APP_MIME = "text/html;profile=mcp-app"
@@ -78,70 +79,33 @@ def _format_receipt_markdown(res: dict[str, Any]) -> str:
     status = res.get("status", "")
     if status == "running":
         lines = [
-            f"[Codex Forge · RUNNING] run_id={res['run_id']} stage={res['stage_id']} round={res['round']}",
+            f"[Codex Subagent · LAUNCHED] run_id={res['run_id']} stage={res['stage_id']} round={res['round']}",
             f"thread_id: {res.get('thread_id') or '-'} | elapsed: {res.get('elapsed_sec', 0)}s | focus: {res.get('active_focus', '')}",
-            f"events_so_far: {res.get('events_so_far', 0)} | live_items: {res.get('live_items_count', 0)}",
         ]
+        if res.get("wait_command"):
+            lines.append(f"wait_command: {res['wait_command']}")
         recent = res.get("recent_steps") or []
         if recent:
             lines.append("Recent steps:")
             for st in recent:
                 lines.append(f"  - [{st['event_id']}] ({st['kind']}) {st['summary']}")
-        lines.append(res.get("next_action", "Call forge_wait_stage to continue waiting."))
+        lines.append(
+            res.get(
+                "next_action",
+                "Run wait_command via run_command (WaitMsBeforeAsync=10000) and end your turn to be woken up automatically when Codex finishes.",
+            )
+        )
         return "\n".join(lines)
 
     receipt = res.get("receipt")
     if not isinstance(receipt, dict):
         return json.dumps(res, ensure_ascii=False, indent=2)
 
-    dur_ms = receipt.get("duration_ms")
-    dur_str = f"{dur_ms / 1000.0:.1f}s" if isinstance(dur_ms, (int, float)) else "-"
-    lines = [
-        f"[Verification Receipt] run_id={receipt['run_id']} | stage={receipt['stage_id']} | round={receipt['round']} | turn_status={receipt['turn_status']} | duration={dur_str}",
-        f"thread_id: {res.get('thread_id') or '-'} | stage_status: {res.get('stage_status', 'awaiting_review')}",
-        f"Events recorded: {receipt.get('events_count', 0)} ({json.dumps(receipt.get('counts_by_kind') or {}, ensure_ascii=False)})",
-    ]
-
-    files = receipt.get("files_touched") or []
-    lines.append(f"Files touched ({len(files)}):")
-    for f in files[:30]:
-        sz = f"{f['size_bytes']} B" if f.get("size_bytes") is not None else "n/a"
-        flag = f" [ANOMALY: {f['anomaly']}]" if f.get("anomaly") else ""
-        lines.append(f"  - {f['kind']} {f['path']} (+{f['added']} -{f['removed']}, {sz}){flag}")
-    if len(files) > 30:
-        lines.append(f"  … and {len(files) - 30} more files")
-
-    if receipt.get("empty_files"):
-        lines.append(f"WARNING empty (0 B) files: {', '.join(receipt['empty_files'])}")
-    if receipt.get("missing_files"):
-        lines.append(f"WARNING missing files: {', '.join(receipt['missing_files'])}")
-
-    failed_cmds = receipt.get("failed_commands") or []
-    lines.append(f"Commands executed: {receipt.get('commands_total', 0)} | Non-zero/failed: {len(failed_cmds)}")
-    for fc in failed_cmds[:10]:
-        lines.append(
-            f"  - [{fc['event_id']}] exit={fc['exit_code']} cmd=`{fc['command']}` tail={fc['output_tail'][:160]!r}"
-        )
-
-    err_evs = receipt.get("error_events") or []
-    if err_evs:
-        lines.append(f"Error events ({len(err_evs)}):")
-        for ee in err_evs[:8]:
-            lines.append(f"  - [{ee['event_id']}] {ee['message']}")
-
-    clues = receipt.get("suspicious_clues") or []
-    if clues:
-        lines.append(f"Suspicious clues ({len(clues)} — inspect with forge_search_trace/forge_read_trace):")
-        for cl in clues[:12]:
-            lines.append(f"  - [{cl['event_id']}] ({cl['kind']}/{cl['keyword']}) {cl['snippet']}")
-
-    excerpt = receipt.get("codex_reply_excerpt") or ""
-    if excerpt:
-        lines.append("Codex reply excerpt:")
-        lines.append(excerpt)
-
-    lines.append(receipt.get("search_hint", ""))
-    return "\n".join(lines)
+    return format_receipt_markdown(
+        receipt,
+        thread_id=res.get("thread_id"),
+        stage_status=str(res.get("stage_status", "completed")),
+    )
 
 
 class CodexForgeMcpServer:
@@ -154,6 +118,9 @@ class CodexForgeMcpServer:
     ) -> None:
         self.manager = manager
         self.ui_html_path = Path(ui_html_path)
+        self._ui_html_cache_lock = threading.Lock()
+        self._ui_html_cache_sig: Optional[tuple[str, int, int]] = None
+        self._ui_html_cache_text: Optional[str] = None
         self._tool_defs = self._build_tool_definitions()
 
     def _build_tool_definitions(self) -> list[dict[str, Any]]:
@@ -165,9 +132,10 @@ class CodexForgeMcpServer:
                     "Default Antigravity native subagent tool backed by local Codex (`codex app-server --stdio`). "
                     "Omit `run_id` to launch a fresh persistent Codex subagent for a task; pass an existing `run_id` "
                     "to send a follow-up message on the exact same persistent `thread_id` (like `send_message`). "
-                    "Pair with `forge_open_panel` to stream live progress in the side pane. Returns a concise response "
-                    "plus a deterministic Verification Receipt, or status='running' if still executing after wait_sec "
-                    "(resume with `forge_wait_stage`)."
+                    "Dispatches immediately in the background (like `invoke_subagent`) and returns `run_id` plus a "
+                    "`wait_command`: pair with `forge_open_panel(run_id)` for live side-pane streaming and execute "
+                    "`wait_command` via `run_command` (WaitMsBeforeAsync=10000), then end your turn — Antigravity "
+                    "wakes you automatically with the full Verification Receipt when Codex finishes."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -202,11 +170,6 @@ class CodexForgeMcpServer:
                             "type": "string",
                             "enum": ["never", "on-request"],
                             "description": "Optional Codex approval policy override.",
-                        },
-                        "wait_sec": {
-                            "type": "number",
-                            "description": "Safe wait window in seconds before returning a running snapshot (default 120).",
-                            "default": 120,
                         },
                     },
                     "required": ["prompt"],
@@ -303,9 +266,9 @@ class CodexForgeMcpServer:
                 "name": "forge_run_stage",
                 "title": "Run Codex Stage",
                 "description": (
-                    "Dispatch a stage prompt (or revision feedback) onto the run's persistent Codex thread_id. "
-                    "Never resets the thread. Returns a compact deterministic Verification Receipt when done, "
-                    "or status='running' + progress snapshot if still executing after wait_sec (resume with forge_wait_stage)."
+                    "Dispatch a stage prompt (or revision feedback) asynchronously onto the run's persistent Codex thread_id. "
+                    "Never resets the thread. Returns immediately with `wait_command`: execute via `run_command` "
+                    "(WaitMsBeforeAsync=10000) and end your turn to be woken up automatically with the Verification Receipt."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -323,36 +286,10 @@ class CodexForgeMcpServer:
                             "enum": ["workspace-write", "danger-full-access", "read-only"],
                             "description": "Optional sandbox override for this turn.",
                         },
-                        "wait_sec": {
-                            "type": "number",
-                            "description": "Safe wait window in seconds before returning running snapshot (default 120).",
-                            "default": 120,
-                        },
                     },
                     "required": ["run_id", "prompt"],
                 },
                 "_meta": INLINE_UI_META,
-            },
-            {
-                "name": "forge_wait_stage",
-                "title": "Wait for Running Codex Stage",
-                "description": (
-                    "Continue waiting for a long-running Codex stage without MCP timeout. "
-                    "Silently resumes waiting without spawning duplicate chat cards, and returns "
-                    "the deterministic Verification Receipt once completed or another live snapshot."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "run_id": {"type": "string"},
-                        "wait_sec": {
-                            "type": "number",
-                            "description": "Safe wait window in seconds (default 120).",
-                            "default": 120,
-                        },
-                    },
-                    "required": ["run_id"],
-                },
             },
             {
                 "name": "forge_search_trace",
@@ -635,14 +572,24 @@ class CodexForgeMcpServer:
     def _load_ui_html(self) -> str:
         override = os.environ.get("CODEX_FORGE_UI_HTML")
         path = Path(override) if override else self.ui_html_path
-        if path.is_file():
-            return path.read_text(encoding="utf-8")
-        return (
-            "<!doctype html><html><body style='font-family:system-ui;padding:16px'>"
-            "<h3>Codex Forge UI bundle not built yet</h3>"
-            f"<p>Expected: <code>{path}</code></p>"
-            "</body></html>"
-        )
+        try:
+            st = path.stat()
+            sig = (str(path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (
+                "<!doctype html><html><body style='font-family:system-ui;padding:16px'>"
+                "<h3>Codex Forge UI bundle not built yet</h3>"
+                f"<p>Expected: <code>{path}</code></p>"
+                "</body></html>"
+            )
+        with self._ui_html_cache_lock:
+            if self._ui_html_cache_sig == sig and self._ui_html_cache_text is not None:
+                return self._ui_html_cache_text
+        text = path.read_text(encoding="utf-8")
+        with self._ui_html_cache_lock:
+            self._ui_html_cache_sig = sig
+            self._ui_html_cache_text = text
+        return text
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "forge_invoke":
@@ -655,7 +602,7 @@ class CodexForgeMcpServer:
                 reasoning_effort=args.get("reasoning_effort"),
                 sandbox=args.get("sandbox"),
                 approval_policy=args.get("approval_policy"),
-                wait_sec=float(args.get("wait_sec", 120.0)),
+                wait_sec=float(args.get("wait_sec", 0.0)),
             )
             rid = str(res.get("run_id") or args.get("run_id") or "")
             meta = self.manager.get_run(rid) if rid else None
@@ -742,7 +689,7 @@ class CodexForgeMcpServer:
                 model=args.get("model"),
                 reasoning_effort=args.get("reasoning_effort"),
                 sandbox=args.get("sandbox"),
-                wait_sec=float(args.get("wait_sec", 120.0)),
+                wait_sec=float(args.get("wait_sec", 0.0)),
             )
             meta = self.manager.get_run(str(args["run_id"]))
             return {
@@ -1084,6 +1031,7 @@ def main() -> None:
     manager = RunManager(store=store, codex_bin=args.codex_bin)
     mcp_server = CodexForgeMcpServer(manager=manager, ui_html_path=Path(args.ui_html))
     transport = StdioMcpTransport(mcp_server)
+    manager.start_background_warmup()
     transport.serve_forever()
 
 

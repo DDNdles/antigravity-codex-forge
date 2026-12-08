@@ -10,14 +10,19 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 import threading
 import time
-import tomllib
-import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+
+_CODEX_CFG_CACHE_LOCK = threading.Lock()
+_CODEX_CFG_CACHE_SIG: Optional[tuple[str, int, int]] = None
+_CODEX_CFG_CACHE_VAL: Optional[dict[str, Any]] = None
+
+_PROJECTS_CACHE_LOCK = threading.Lock()
+_PROJECTS_CACHE_TS: float = 0.0
+_PROJECTS_CACHE_VAL: list[dict[str, str]] = []
 
 from .app_server_client import CodexAppServerClient, normalize_sandbox_mode
 from .trace_store import (
@@ -28,6 +33,7 @@ from .trace_store import (
     split_unified_diff_by_file,
     strip_ansi,
 )
+from .wait_run import build_wait_command
 
 
 def _basename(path_str: str) -> str:
@@ -85,6 +91,8 @@ def _create_non_invasive_git_ref(cwd: str, run_id: str, stage_id: str, score: fl
             timeout=10,
         )
         parent_args = ["-p", head_res.stdout.strip()] if head_res.returncode == 0 and head_res.stdout.strip() else []
+
+        import tempfile
 
         with tempfile.TemporaryDirectory(prefix="codex-forge-idx-") as tmpdir:
             tmp_index = os.path.join(tmpdir, "index")
@@ -153,7 +161,8 @@ def _codex_home_dir() -> Path:
 
 
 def _read_codex_config_and_catalog() -> dict[str, Any]:
-    """Read local `~/.codex/config.toml` and optional `model_catalog_json` (0ms, stdlib only)."""
+    """Read local `~/.codex/config.toml` and optional `model_catalog_json` (cached by mtime)."""
+    global _CODEX_CFG_CACHE_SIG, _CODEX_CFG_CACHE_VAL
     codex_dir = _codex_home_dir()
     cfg_path = codex_dir / "config.toml"
     defaults: dict[str, Any] = {
@@ -165,8 +174,28 @@ def _read_codex_config_and_catalog() -> dict[str, Any]:
         "enabled_reasoning_efforts": [],
         "catalog_models": [],
     }
-    if not cfg_path.is_file():
+    try:
+        cfg_stat = cfg_path.stat()
+        cfg_mtime = cfg_stat.st_mtime_ns
+    except OSError:
         return defaults
+
+    with _CODEX_CFG_CACHE_LOCK:
+        if _CODEX_CFG_CACHE_VAL is not None and _CODEX_CFG_CACHE_SIG is not None:
+            cached_dir, cached_cfg_mt, cached_cat_mt = _CODEX_CFG_CACHE_SIG
+            if cached_dir == str(codex_dir) and cached_cfg_mt == cfg_mtime:
+                cat_path_str = _CODEX_CFG_CACHE_VAL.get("_cat_path", "")
+                cur_cat_mt = 0
+                if cat_path_str:
+                    try:
+                        cur_cat_mt = os.stat(cat_path_str).st_mtime_ns
+                    except OSError:
+                        cur_cat_mt = -1
+                if cur_cat_mt == cached_cat_mt:
+                    return {k: v for k, v in _CODEX_CFG_CACHE_VAL.items() if k != "_cat_path"}
+
+    import tomllib
+
     try:
         cfg = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception:
@@ -189,41 +218,48 @@ def _read_codex_config_and_catalog() -> dict[str, Any]:
             str(x).strip() for x in desktop_cfg["enabled-reasoning-efforts"] if str(x).strip()
         ]
 
+    cat_path_str = ""
+    cat_mtime = 0
     cat_rel = cfg.get("model_catalog_json")
     if isinstance(cat_rel, str) and cat_rel.strip():
         cat_path = Path(cat_rel.strip())
         if not cat_path.is_absolute():
             cat_path = codex_dir / cat_path
-        if cat_path.is_file():
-            try:
-                raw_cat = json.loads(cat_path.read_text(encoding="utf-8"))
-                models_arr = raw_cat.get("models") if isinstance(raw_cat, dict) else []
-                parsed: list[dict[str, Any]] = []
-                for item in models_arr or []:
-                    if not isinstance(item, dict):
-                        continue
-                    mid = str(item.get("slug") or item.get("model") or item.get("id") or "").strip()
-                    if not mid:
-                        continue
-                    efforts: list[dict[str, str]] = []
-                    for ef in item.get("supported_reasoning_levels") or []:
-                        if isinstance(ef, dict):
-                            val = str(ef.get("effort") or ef.get("reasoningEffort") or "").strip()
-                            if val:
-                                efforts.append({"effort": val, "description": str(ef.get("description") or "").strip()})
-                    parsed.append(
-                        {
-                            "id": mid,
-                            "display_name": str(item.get("display_name") or item.get("displayName") or mid).strip(),
-                            "description": str(item.get("description") or "").strip(),
-                            "is_default": False,
-                            "default_reasoning_effort": str(item.get("default_reasoning_level") or "").strip(),
-                            "supported_reasoning_efforts": efforts,
-                        }
-                    )
-                defaults["catalog_models"] = parsed
-            except Exception:
-                pass
+        cat_path_str = str(cat_path)
+        try:
+            cat_mtime = cat_path.stat().st_mtime_ns
+            raw_cat = json.loads(cat_path.read_text(encoding="utf-8"))
+            models_arr = raw_cat.get("models") if isinstance(raw_cat, dict) else []
+            parsed: list[dict[str, Any]] = []
+            for item in models_arr or []:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("slug") or item.get("model") or item.get("id") or "").strip()
+                if not mid:
+                    continue
+                efforts: list[dict[str, str]] = []
+                for ef in item.get("supported_reasoning_levels") or []:
+                    if isinstance(ef, dict):
+                        val = str(ef.get("effort") or ef.get("reasoningEffort") or "").strip()
+                        if val:
+                            efforts.append({"effort": val, "description": str(ef.get("description") or "").strip()})
+                parsed.append(
+                    {
+                        "id": mid,
+                        "display_name": str(item.get("display_name") or item.get("displayName") or mid).strip(),
+                        "description": str(item.get("description") or "").strip(),
+                        "is_default": False,
+                        "default_reasoning_effort": str(item.get("default_reasoning_level") or "").strip(),
+                        "supported_reasoning_efforts": efforts,
+                    }
+                )
+            defaults["catalog_models"] = parsed
+        except Exception:
+            pass
+
+    with _CODEX_CFG_CACHE_LOCK:
+        _CODEX_CFG_CACHE_SIG = (str(codex_dir), cfg_mtime, cat_mtime)
+        _CODEX_CFG_CACHE_VAL = {**defaults, "_cat_path": cat_path_str}
     return defaults
 
 
@@ -261,6 +297,8 @@ def _file_uri_to_path(uri: str) -> str:
         return ""
     if not raw.lower().startswith("file://"):
         return os.path.normpath(raw)
+    import urllib.parse
+
     parsed = urllib.parse.urlparse(raw)
     decoded = urllib.parse.unquote(parsed.path or "")
     if parsed.netloc and parsed.netloc.lower() not in ("", "localhost"):
@@ -273,8 +311,14 @@ def _file_uri_to_path(uri: str) -> str:
     return os.path.normpath(decoded)
 
 
-def _read_antigravity_projects() -> list[dict[str, str]]:
-    """Discover local Antigravity projects from ~/.gemini/config/projects/*.json."""
+def _read_antigravity_projects(force_refresh: bool = False) -> list[dict[str, str]]:
+    """Discover local Antigravity projects from ~/.gemini/config/projects/*.json (cached 30s)."""
+    global _PROJECTS_CACHE_TS, _PROJECTS_CACHE_VAL
+    now_t = time.monotonic()
+    with _PROJECTS_CACHE_LOCK:
+        if not force_refresh and _PROJECTS_CACHE_TS > 0 and (now_t - _PROJECTS_CACHE_TS) < 30.0:
+            return list(_PROJECTS_CACHE_VAL)
+
     proj_dir = Path.home() / ".gemini" / "config" / "projects"
     if not proj_dir.is_dir():
         return []
@@ -324,7 +368,11 @@ def _read_antigravity_projects() -> list[dict[str, str]]:
         entries.append((mtime, {"id": pid, "name": name, "cwd": cwd}))
 
     entries.sort(key=lambda item: item[0], reverse=True)
-    return [item[1] for item in entries]
+    result = [item[1] for item in entries]
+    with _PROJECTS_CACHE_LOCK:
+        _PROJECTS_CACHE_VAL = list(result)
+        _PROJECTS_CACHE_TS = time.monotonic()
+    return result
 
 
 def _normalize_approval_policy(policy: Optional[str]) -> str:
@@ -603,6 +651,8 @@ class RunManager:
         self._usage_cache: Optional[dict[str, Any]] = None
         self._usage_cache_ready: bool = False
         self._usage_cache_ts: float = 0.0
+        self._warmup_started: bool = False
+        self._meta_refresh_inflight: bool = False
         self._user_prefs: dict[str, Optional[str]] = {
             "model": None,
             "reasoning_effort": None,
@@ -613,7 +663,63 @@ class RunManager:
         # Re-hydrate thread_id -> run_id map from persisted runs
         self._index_existing_runs()
 
-    def get_registered_models(self, force_refresh: bool = False) -> dict[str, Any]:
+    def start_background_warmup(self) -> None:
+        """Non-blocking background warmup of local caches + `codex app-server` + ephemeral thread.
+
+        Eliminates ~250ms process spawn + ~2s cold `thread/start` latency from the user's first prompt.
+        """
+        if os.environ.get("CODEX_FORGE_DISABLE_WARMUP") == "1":
+            return
+        with self._lock:
+            if self._warmup_started:
+                return
+            self._warmup_started = True
+
+        def _warm() -> None:
+            try:
+                _read_antigravity_projects()
+                self.get_registered_models(force_refresh=False, allow_spawn=False)
+            except Exception:
+                pass
+            try:
+                warm_cwd = os.getcwd()
+                latest_runs = self.store.list_runs(limit=1)
+                if latest_runs and latest_runs[0].get("cwd"):
+                    warm_cwd = str(latest_runs[0]["cwd"])
+                if hasattr(self.client, "warmup"):
+                    self.client.warmup(cwd=warm_cwd)
+                elif hasattr(self.client, "ensure_started"):
+                    self.client.ensure_started()
+                # Refresh models & usage once app-server is warm and push update to any open UI
+                self.get_registered_models(force_refresh=False, allow_spawn=True)
+                self.get_codex_usage(force_refresh=False, allow_spawn=True)
+                rid = latest_runs[0]["run_id"] if latest_runs else ""
+                self.store.notify_stream_change(rid)
+            except Exception:
+                pass
+
+        threading.Thread(target=_warm, name="codex-forge-warmup", daemon=True).start()
+
+    def _trigger_async_meta_refresh(self, notify_run_id: str = "") -> None:
+        with self._lock:
+            if self._meta_refresh_inflight:
+                return
+            self._meta_refresh_inflight = True
+
+        def _refresh() -> None:
+            try:
+                self.get_registered_models(force_refresh=False, allow_spawn=True)
+                self.get_codex_usage(force_refresh=False, allow_spawn=True)
+                self.store.notify_stream_change(notify_run_id)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._meta_refresh_inflight = False
+
+        threading.Thread(target=_refresh, name="codex-meta-refresh", daemon=True).start()
+
+    def get_registered_models(self, force_refresh: bool = False, *, allow_spawn: bool = True) -> dict[str, Any]:
         """Return registered Codex models (from live `model/list` or `~/.codex` catalog) and config defaults."""
         now_t = time.monotonic()
         with self._lock:
@@ -624,7 +730,9 @@ class RunManager:
         raw_models: list[dict[str, Any]] = []
         source = "catalog"
 
-        should_query_rpc = force_refresh or bool(getattr(self.client, "is_running", False)) or not cfg["catalog_models"]
+        client_running = bool(getattr(self.client, "is_running", False))
+        wants_rpc = force_refresh or client_running or not cfg["catalog_models"]
+        should_query_rpc = wants_rpc and (allow_spawn or client_running or force_refresh)
         if should_query_rpc and hasattr(self.client, "model_list"):
             try:
                 rpc_models = self.client.model_list(include_hidden=False)
@@ -633,6 +741,8 @@ class RunManager:
                     source = "app-server"
             except Exception:
                 pass
+        elif wants_rpc and not allow_spawn and not client_running:
+            self._trigger_async_meta_refresh()
 
         if not raw_models:
             raw_models = list(cfg["catalog_models"])
@@ -701,7 +811,7 @@ class RunManager:
             self._models_cache_ts = now_t
         return dict(payload)
 
-    def get_codex_usage(self, force_refresh: bool = False) -> Optional[dict[str, Any]]:
+    def get_codex_usage(self, force_refresh: bool = False, *, allow_spawn: bool = True) -> Optional[dict[str, Any]]:
         """Query logged-in Codex ChatGPT subscription rate limits if available; returns None otherwise."""
         now_t = time.monotonic()
         with self._lock:
@@ -716,9 +826,10 @@ class RunManager:
             return None
 
         cfg = _read_codex_config_and_catalog()
+        client_running = bool(getattr(self.client, "is_running", False))
         should_probe = (
             force_refresh
-            or bool(getattr(self.client, "is_running", False))
+            or client_running
             or _should_probe_codex_account(cfg)
         )
         if not should_probe:
@@ -727,6 +838,11 @@ class RunManager:
                 self._usage_cache_ready = True
                 self._usage_cache_ts = now_t
             return None
+
+        if not allow_spawn and not client_running and not force_refresh:
+            self._trigger_async_meta_refresh()
+            with self._lock:
+                return dict(self._usage_cache) if isinstance(self._usage_cache, dict) else None
 
         usage: Optional[dict[str, Any]] = None
         try:
@@ -980,7 +1096,7 @@ class RunManager:
         reasoning_effort: Optional[str] = None,
         sandbox: Optional[str] = None,
         approval_policy: Optional[str] = None,
-        wait_sec: float = 120.0,
+        wait_sec: float = 0.0,
     ) -> dict[str, Any]:
         """Default Antigravity native subagent entrypoint:
         - Without `run_id`: spawns a fresh persistent Codex subagent (`mode='subagent'`) and runs `prompt`.
@@ -1035,7 +1151,7 @@ class RunManager:
 
     def resolve_run_id(self, run_id: str = "") -> Optional[str]:
         if run_id:
-            if self.store.load_meta(run_id) is not None:
+            if self.store.has_run(run_id):
                 return run_id
             return None
         runs = self.store.list_runs(limit=1)
@@ -1054,7 +1170,7 @@ class RunManager:
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         sandbox: Optional[str] = None,
-        wait_sec: float = 120.0,
+        wait_sec: float = 0.0,
         prompt_source: str = "gemini",
     ) -> dict[str, Any]:
         meta = self.store.load_meta(run_id)
@@ -1078,40 +1194,21 @@ class RunManager:
         effective_model = model or meta.get("model")
         effective_effort = reasoning_effort or meta.get("reasoning_effort")
         cwd = meta["cwd"]
-
-        # Ensure persistent thread_id (NEVER reset or discard thread across stages/rounds!)
         thread_id = meta.get("thread_id")
-        if not thread_id:
-            start_res = self.client.thread_start(
-                cwd=cwd,
-                sandbox=effective_sandbox,
-                model=effective_model,
-                approval_policy=effective_approval,
-            )
-            thread_id = start_res["thread_id"]
-            if not effective_model and start_res.get("model"):
-                effective_model = start_res["model"]
-        else:
-            self.client.thread_resume(
-                thread_id=thread_id,
-                cwd=cwd,
-                sandbox=effective_sandbox,
-                model=effective_model,
-                approval_policy=effective_approval,
-            )
 
+        # Mark running and append prompt BEFORE potentially slow thread_start/resume
+        # so the UI renders the user bubble and live indicator in <15ms.
         round_num = 1
 
         def _prepare(m: dict[str, Any]) -> None:
             nonlocal round_num
-            m["thread_id"] = thread_id
             if effective_model:
                 m["model"] = effective_model
             if effective_effort:
                 m["reasoning_effort"] = effective_effort
             m["status"] = "running"
             m["active_stage_id"] = stage_id
-            m["active_focus"] = f"Starting {stage_id}…"
+            m["active_focus"] = "Starting Codex…" if not thread_id else f"Starting {stage_id}…"
             m["turn_started_at_ms"] = now_ms()
             m["plan_steps"] = []
             for st in m["stages"]:
@@ -1126,7 +1223,8 @@ class RunManager:
 
         turn_state = _ActiveTurnState(run_id, stage_id, round_num)
         with self._lock:
-            self._thread_to_run[thread_id] = run_id
+            if thread_id:
+                self._thread_to_run[thread_id] = run_id
             self._active_turns[run_id] = turn_state
 
         self._cancel_pending_approvals(run_id)
@@ -1147,27 +1245,72 @@ class RunManager:
             status="completed",
         )
 
-        # Dispatch turn/start on the persistent thread_id
-        try:
-            turn_res = self.client.turn_start(
-                thread_id=thread_id,
-                text=prompt,
-                cwd=cwd,
-                model=effective_model,
-                effort=effective_effort,
-                sandbox=effective_sandbox,
-                approval_policy=effective_approval,
-            )
-        except Exception as exc:
-            self._abort_turn_start(run_id, stage_id, round_num, turn_state, str(exc))
-            raise
+        # Ensure persistent thread_id (NEVER reset or discard thread across stages/rounds!)
+        # and dispatch turn/start on it.
+        def _dispatch_turn() -> None:
+            nonlocal thread_id, effective_model
+            try:
+                if not thread_id:
+                    start_res = self.client.thread_start(
+                        cwd=cwd,
+                        sandbox=effective_sandbox,
+                        model=effective_model,
+                        approval_policy=effective_approval,
+                    )
+                    thread_id = start_res["thread_id"]
+                    if not effective_model and start_res.get("model"):
+                        effective_model = start_res["model"]
+                    with self._lock:
+                        self._thread_to_run[thread_id] = run_id
+                    self.store.update_meta(
+                        run_id,
+                        lambda m: (
+                            m.__setitem__("thread_id", thread_id),
+                            m.__setitem__("model", effective_model) if effective_model else None,
+                        ),
+                    )
+                else:
+                    self.client.thread_resume(
+                        thread_id=thread_id,
+                        cwd=cwd,
+                        sandbox=effective_sandbox,
+                        model=effective_model,
+                        approval_policy=effective_approval,
+                    )
 
-        tid_returned = turn_res.get("turn_id")
-        if tid_returned:
-            with turn_state.cond:
-                turn_state.turn_id = tid_returned
-            self.store.update_meta(run_id, lambda m: m.__setitem__("active_turn_id", tid_returned))
+                turn_res = self.client.turn_start(
+                    thread_id=thread_id,
+                    text=prompt,
+                    cwd=cwd,
+                    model=effective_model,
+                    effort=effective_effort,
+                    sandbox=effective_sandbox,
+                    approval_policy=effective_approval,
+                )
+            except Exception as exc:
+                self._abort_turn_start(run_id, stage_id, round_num, turn_state, str(exc))
+                if wait_sec > 0:
+                    raise
+                return
 
+            tid_returned = turn_res.get("turn_id")
+            if tid_returned:
+                with turn_state.cond:
+                    turn_state.turn_id = tid_returned
+                self.store.update_meta(run_id, lambda m: m.__setitem__("active_turn_id", tid_returned))
+
+        if float(wait_sec or 0.0) <= 0.0:
+            # Official-subagent-style instant async dispatch (<15ms):
+            # Launch Codex in background and return immediately so the host wakes the
+            # parent agent reactively via `wait_run.py` with zero wait-polling loops.
+            threading.Thread(
+                target=_dispatch_turn,
+                name=f"codex-dispatch-{run_id[-6:]}",
+                daemon=True,
+            ).start()
+            return self._build_running_snapshot(run_id, turn_state)
+
+        _dispatch_turn()
         return self._wait_for_turn(run_id, turn_state, wait_sec=wait_sec)
 
     def _abort_turn_start(
@@ -1294,6 +1437,13 @@ class RunManager:
             for ev in events[-6:]
         ]
         elapsed_sec = round((now_ms() - turn_state.started_at_ms) / 1000.0, 1)
+        wait_cmd = build_wait_command(
+            self.store.data_dir,
+            run_id,
+            turn_state.stage_id,
+            turn_state.round_num,
+            server_pid=os.getpid(),
+        )
         return {
             "status": "running",
             "run_id": run_id,
@@ -1306,7 +1456,12 @@ class RunManager:
             "events_so_far": len(events),
             "live_items_count": len(live_items),
             "recent_steps": recent,
-            "next_action": "Stage is still running on Codex. Call forge_wait_stage(run_id=...) to continue waiting without timing out.",
+            "wait_command": wait_cmd,
+            "next_action": (
+                "Codex subagent is running in the background. Execute `wait_command` via `run_command` "
+                "(WaitMsBeforeAsync=10000, IsDaemon=false) and end your turn — the host will wake you "
+                "automatically with the full Verification Receipt as soon as Codex finishes. Do NOT poll."
+            ),
         }
 
     # ------------------------------------------------------------------
@@ -1692,8 +1847,8 @@ class RunManager:
 
         runs_list = self.store.list_runs(limit=50) if include_runs else None
         include_models = include_runs or int(since_seq or 0) == 0
-        models_bundle = self.get_registered_models(force_refresh=False) if include_models else None
-        codex_usage = self.get_codex_usage(force_refresh=False) if include_models else (
+        models_bundle = self.get_registered_models(force_refresh=False, allow_spawn=False) if include_models else None
+        codex_usage = self.get_codex_usage(force_refresh=False, allow_spawn=False) if include_models else (
             dict(self._usage_cache) if isinstance(self._usage_cache, dict) else None
         )
         projects_list = _read_antigravity_projects() if (include_models or not resolved) else None
@@ -2645,7 +2800,7 @@ class RunManager:
 
     def _set_focus(self, run_id: str, focus: str) -> None:
         try:
-            current = self.store.load_meta(run_id)
+            current = self.store.load_meta_readonly(run_id)
             if current is not None and current.get("active_focus") == focus:
                 return
             self.store.update_meta(run_id, lambda m: m.__setitem__("active_focus", focus))

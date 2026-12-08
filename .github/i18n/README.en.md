@@ -52,7 +52,7 @@
 | **Thread Continuity** | Resets every call | Manual resume | **Persistent `thread_id` across follow-ups** |
 | **Mid-Turn Control** | None | Ctrl+C restart | **Live `turn/steer` + `turn/interrupt`** |
 | **Model & Permissions** | Edit config files manually | CLI flags | **Live popovers for registered Codex models, effort & permissions** |
-| **Long Jobs & Context** | MCP timeouts / log dumps | Manual copy-paste | **`forge_wait_stage` relay + Verification Receipt + on-demand trace** |
+| **Long Jobs & Context** | MCP timeouts / log dumps | Manual copy-paste | **Reactive background wakeup + Verification Receipt + on-demand trace** |
 
 - **Native Subagent by Default**: `forge_invoke` mirrors Antigravity's native `invoke_subagent` / `send_message`—omit `run_id` to spawn a fresh persistent Codex subagent, or pass `run_id` to continue the exact same thread. Turns complete cleanly as `completed` with no forced interviews or scoring UI.
 - **Header Session Switcher & Antigravity Project Sync**: Click `Codex Forge ⌄` in the header to switch or create persistent subagent sessions without a nested sidebar; the empty home screen reads your real local Antigravity projects from `~/.gemini/config/projects/*.json` with live search and instant switching.
@@ -117,7 +117,6 @@ All tools are exposed under the `codex-forge_forge` plugin MCP server (alongside
 | --- | --- | --- |
 | `forge_invoke` | **Primary tool**: invoke or message Codex | Omit `run_id` for a new subagent; pass `run_id` to continue the same `thread_id` |
 | `forge_open_panel` | Open or refresh the live side pane | Declares the `aux_pane` entrypoint for live streaming & direct chat |
-| `forge_wait_stage` | Anti-timeout continuation | Resumes waiting whenever a long turn returns `status: "running"` |
 | `forge_steer` | Live mid-turn steer / interrupt | Sends `turn/steer` course corrections or `turn/interrupt` hard stops |
 | `forge_search_trace` | On-demand trace search | Filters persisted events by regex/keyword, event kind, or `only_errors` |
 | `forge_read_trace` | Paginated event / diff reader | Inspects full command output or unified file diffs by `event_id` / `file_path` |

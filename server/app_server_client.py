@@ -16,7 +16,6 @@ import collections
 import concurrent.futures
 import json
 import os
-import shutil
 import subprocess
 import sys
 import threading
@@ -25,6 +24,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from . import VERSION
+
+_CODEX_EXE_CACHE: dict[str, str] = {}
 
 
 class AppServerError(RuntimeError):
@@ -38,6 +39,11 @@ class AppServerError(RuntimeError):
 
 def find_codex_executable(explicit_path: Optional[str] = None) -> str:
     """Locate the native `codex.exe` binary on Windows (or `codex` on POSIX)."""
+    cache_key = explicit_path or os.environ.get("CODEX_FORGE_BIN") or ""
+    cached = _CODEX_EXE_CACHE.get(cache_key)
+    if cached and os.path.isfile(cached):
+        return cached
+
     candidates: list[str] = []
     if explicit_path:
         candidates.append(explicit_path)
@@ -56,11 +62,15 @@ def find_codex_executable(explicit_path: Optional[str] = None) -> str:
 
     for cand in candidates:
         if cand and os.path.isfile(cand):
+            _CODEX_EXE_CACHE[cache_key] = cand
             return cand
+
+    import shutil
 
     for name in ("codex.exe", "codex"):
         found = shutil.which(name)
         if found:
+            _CODEX_EXE_CACHE[cache_key] = found
             return found
 
     raise FileNotFoundError(
@@ -150,6 +160,39 @@ class CodexAppServerClient:
             if self.is_running and self._initialized:
                 return
             self._start_process_locked()
+
+    def warmup(self, cwd: Optional[str] = None) -> None:
+        """Pre-warm `codex app-server` and its internal thread runtime in the background.
+
+        Runs a disposable ephemeral `thread/start` followed by `thread/unsubscribe` so
+        Codex initializes its internal config/skills/MCP/SQLite subsystems ahead of the
+        user's first prompt without polluting persisted Codex thread history.
+        """
+        self.ensure_started()
+        with self._lock:
+            if self._closed or self._loaded_threads:
+                return
+        warm_cwd = os.path.abspath(cwd) if cwd and os.path.isdir(cwd) else os.getcwd()
+        try:
+            res = self._send_request(
+                "thread/start",
+                {
+                    "cwd": warm_cwd,
+                    "sandbox": "read-only",
+                    "approvalPolicy": "never",
+                    "ephemeral": True,
+                },
+                timeout=25.0,
+            )
+            thread_obj = res.get("thread") if isinstance(res, dict) else {}
+            ep_id = thread_obj.get("id") if isinstance(thread_obj, dict) else None
+            if ep_id:
+                try:
+                    self._send_request("thread/unsubscribe", {"threadId": ep_id}, timeout=5.0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def _start_process_locked(self) -> None:
         if self._proc is not None and self._proc.poll() is None:

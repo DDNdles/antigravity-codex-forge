@@ -146,6 +146,8 @@ class TraceStore:
         self._change_cond = threading.Condition(self._lock)
         self._meta_cache: dict[str, dict[str, Any]] = {}
         self._seq_cache: dict[str, int] = {}
+        self._events_cache: dict[str, list[dict[str, Any]]] = {}
+        self._events_file_sig: dict[str, tuple[int, int]] = {}
         # run_id -> {item_id -> live_item_dict}
         self._live_items: dict[str, dict[str, dict[str, Any]]] = {}
         self._live_order: dict[str, list[str]] = {}
@@ -184,17 +186,35 @@ class TraceStore:
             self._bump_locked(run_id)
             return json.loads(json.dumps(meta))
 
+    def _load_meta_ref_locked(self, run_id: str) -> Optional[dict[str, Any]]:
+        """Internal read-only cached meta lookup without JSON deep copy."""
+        cached = self._meta_cache.get(run_id)
+        if cached is not None:
+            return cached
+        mp = self.meta_path(run_id)
+        if not mp.is_file():
+            return None
+        with open(mp, "r", encoding="utf-8") as fh:
+            meta = json.load(fh)
+        self._meta_cache[run_id] = meta
+        return meta
+
+    def has_run(self, run_id: str) -> bool:
+        with self._lock:
+            return self._load_meta_ref_locked(run_id) is not None
+
     def load_meta(self, run_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
-            if run_id in self._meta_cache:
-                return json.loads(json.dumps(self._meta_cache[run_id]))
-            mp = self.meta_path(run_id)
-            if not mp.is_file():
+            meta = self._load_meta_ref_locked(run_id)
+            if meta is None:
                 return None
-            with open(mp, "r", encoding="utf-8") as fh:
-                meta = json.load(fh)
-            self._meta_cache[run_id] = meta
             return json.loads(json.dumps(meta))
+
+    def load_meta_readonly(self, run_id: str) -> Optional[dict[str, Any]]:
+        """Fast read-only snapshot (shallow top-level copy) for internal callers that don't mutate nested dicts."""
+        with self._lock:
+            meta = self._load_meta_ref_locked(run_id)
+            return dict(meta) if meta is not None else None
 
     def update_meta(self, run_id: str, mutator: Any) -> dict[str, Any]:
         """Atomically read-modify-write meta.json under lock."""
@@ -209,43 +229,41 @@ class TraceStore:
         runs: list[dict[str, Any]] = []
         if not self.runs_dir.is_dir():
             return runs
-        for entry in self.runs_dir.iterdir():
-            if not entry.is_dir():
-                continue
-            mp = entry / "meta.json"
-            if not mp.is_file():
-                continue
-            try:
-                meta = self.load_meta(entry.name)
-                if meta:
-                    stages = meta.get("stages") or []
-                    passed_count = sum(
-                        1 for s in stages if s.get("status") in ("passed", "user_approved")
-                    )
-                    best_scores = [
-                        s.get("best_score") for s in stages if s.get("best_score") is not None
-                    ]
-                    runs.append(
-                        {
-                            "run_id": meta["run_id"],
-                            "title": meta.get("title", ""),
-                            "cwd": meta.get("cwd", ""),
-                            "status": meta.get("status", "created"),
-                            "active_stage_id": meta.get("active_stage_id"),
-                            "active_round": meta.get("active_round", 0),
-                            "active_focus": meta.get("active_focus", ""),
-                            "target_score": meta.get("target_score", 9.5),
-                            "stages_total": len(stages),
-                            "stages_done": passed_count,
-                            "latest_score": best_scores[-1] if best_scores else None,
-                            "thread_id": meta.get("thread_id"),
-                            "created_at": meta.get("created_at"),
-                            "updated_at": meta.get("updated_at"),
-                            "updated_at_ms": meta.get("updated_at_ms", 0),
-                        }
-                    )
-            except Exception:
-                continue
+        with self._lock:
+            for entry in self.runs_dir.iterdir():
+                if not entry.is_dir():
+                    continue
+                try:
+                    meta = self._load_meta_ref_locked(entry.name)
+                    if meta:
+                        stages = meta.get("stages") or []
+                        passed_count = sum(
+                            1 for s in stages if s.get("status") in ("passed", "user_approved")
+                        )
+                        best_scores = [
+                            s.get("best_score") for s in stages if s.get("best_score") is not None
+                        ]
+                        runs.append(
+                            {
+                                "run_id": meta["run_id"],
+                                "title": meta.get("title", ""),
+                                "cwd": meta.get("cwd", ""),
+                                "status": meta.get("status", "created"),
+                                "active_stage_id": meta.get("active_stage_id"),
+                                "active_round": meta.get("active_round", 0),
+                                "active_focus": meta.get("active_focus", ""),
+                                "target_score": meta.get("target_score", 9.5),
+                                "stages_total": len(stages),
+                                "stages_done": passed_count,
+                                "latest_score": best_scores[-1] if best_scores else None,
+                                "thread_id": meta.get("thread_id"),
+                                "created_at": meta.get("created_at"),
+                                "updated_at": meta.get("updated_at"),
+                                "updated_at_ms": meta.get("updated_at_ms", 0),
+                            }
+                        )
+                except Exception:
+                    continue
         runs.sort(key=lambda r: r.get("updated_at_ms") or 0, reverse=True)
         return runs[:limit]
 
@@ -303,8 +321,46 @@ class TraceStore:
             ep.parent.mkdir(parents=True, exist_ok=True)
             with open(ep, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+            cached = self._events_cache.get(run_id)
+            if cached is not None:
+                cached.append(event)
+                try:
+                    st = ep.stat()
+                    self._events_file_sig[run_id] = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    self._events_file_sig.pop(run_id, None)
             self._bump_locked(run_id)
             return event
+
+    def _get_all_events_cached(self, run_id: str) -> list[dict[str, Any]]:
+        ep = self.events_path(run_id)
+        try:
+            st = ep.stat()
+        except OSError:
+            with self._lock:
+                self._events_cache.pop(run_id, None)
+                self._events_file_sig.pop(run_id, None)
+            return []
+        sig = (st.st_mtime_ns, st.st_size)
+        with self._lock:
+            if self._events_file_sig.get(run_id) == sig and run_id in self._events_cache:
+                return list(self._events_cache[run_id])
+
+        parsed: list[dict[str, Any]] = []
+        with open(ep, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    parsed.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        with self._lock:
+            self._events_cache[run_id] = parsed
+            self._events_file_sig[run_id] = sig
+            self._seq_cache[run_id] = max(self._seq_cache.get(run_id, 0), len(parsed))
+            return list(parsed)
 
     def load_events(
         self,
@@ -315,45 +371,31 @@ class TraceStore:
         round_num: Optional[int] = None,
         limit: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        ep = self.events_path(run_id)
-        if not ep.is_file():
+        all_events = self._get_all_events_cached(run_id)
+        if not all_events:
             return []
+        # Fast-path slice when seq is contiguous 1..N
+        start_idx = 0
+        if since_seq > 0 and since_seq <= len(all_events):
+            if all_events[since_seq - 1].get("seq") == since_seq:
+                start_idx = since_seq
         out: list[dict[str, Any]] = []
-        with open(ep, "r", encoding="utf-8") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if ev.get("seq", 0) <= since_seq:
-                    continue
-                if stage_id is not None and ev.get("stage_id") != stage_id:
-                    continue
-                if round_num is not None and ev.get("round") != round_num:
-                    continue
-                out.append(ev)
-                if limit is not None and len(out) >= limit:
-                    break
+        for ev in all_events[start_idx:]:
+            if ev.get("seq", 0) <= since_seq:
+                continue
+            if stage_id is not None and ev.get("stage_id") != stage_id:
+                continue
+            if round_num is not None and ev.get("round") != round_num:
+                continue
+            out.append(ev)
+            if limit is not None and len(out) >= limit:
+                break
         return out
 
     def get_event_by_id(self, run_id: str, event_id: str) -> Optional[dict[str, Any]]:
-        ep = self.events_path(run_id)
-        if not ep.is_file():
-            return None
-        with open(ep, "r", encoding="utf-8") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if ev.get("event_id") == event_id:
-                    return ev
+        for ev in self._get_all_events_cached(run_id):
+            if ev.get("event_id") == event_id:
+                return ev
         return None
 
     def latest_seq(self, run_id: str) -> int:

@@ -52,7 +52,7 @@
 | **スレッド継続性** | 呼び出しごとにリセット | 手動でセッション再開 | **同一 `thread_id` を永続再利用してシームレスに継続** |
 | **実行中の介入** | 不可 | Ctrl+C でやり直し | **ライブ `turn/steer` 軌道修正 + `turn/interrupt` 中断** |
 | **モデルと権限切替** | 設定ファイルを手動編集 | CLI 引数で指定 | **パネル下部のネイティブカードで Codex モデル・思考強度・権限を即時切替** |
-| **長時間タスクと文脈制御** | MCP タイムアウト・ログ肥大化 | 手動コピー＆ペースト | **`forge_wait_stage` 継続待機 + 検証レシート + オンデマンド Trace 調査** |
+| **長時間タスクと文脈制御** | MCP タイムアウト・ログ肥大化 | 手動コピー＆ペースト | **非同期バックグラウンド自動復帰 + 検証レシート + オンデマンド Trace 調査** |
 
 - **デフォルトはネイティブサブエージェント動作**：`forge_invoke` は Antigravity 標準の `invoke_subagent` / `send_message` と同じ操作感を提供し、`run_id` を省略すれば新規起動、指定すれば同一 `thread_id` で継続します。ターン終了時は強制インタビューや採点 UI なしで素直に `completed` になります。
 - **ヘッダーセッション切替と Antigravity プロジェクト同期**：ヘッダー左上の `Codex Forge ⌄` ポップオーバーからネストされたサイドバーなしで複数セッションを切替・新規作成可能。空のホーム画面は `~/.gemini/config/projects/*.json` からローカルの Antigravity プロジェクトを自動読み込みし、検索・切替に対応します。
@@ -119,7 +119,6 @@ npm run build
 | --- | --- | --- |
 | `forge_invoke` | **メイン入口**：Codex の起動・メッセージ送信 | `run_id` 省略で新規起動、既存 `run_id` 指定で同一 `thread_id` を継続 |
 | `forge_open_panel` | 右サイドペインの起動・更新 | `aux_pane` エントリポイントを開きライブ表示と直接チャットを提供 |
-| `forge_wait_stage` | 長時間タスクのタイムアウト回避待機 | `wait_sec`（既定 120 秒）超過で `status: "running"` が返った際に待機を継続 |
 | `forge_steer` | 実行中のリアルタイム軌道修正・中断 | 実行中ターンへ `turn/steer` を送信、または `turn/interrupt` で即時停止 |
 | `forge_search_trace` | 永続 Trace のオンデマンド検索 | 正規表現・キーワード・イベント種別・`only_errors` でログを絞り込み |
 | `forge_read_trace` | 個別イベント・Diff のページ取得 | `event_id` や `file_path` 指定でコマンド全出力や Unified Diff を閲覧 |
@@ -147,7 +146,7 @@ server/run_server.py (ThreadPool 並列 SEP-1865 MCP App Stdio サーバー)
    └──► ui/dist/app.html            ──► 右 aux_pane 1:1 ネイティブストリーミング UI
 ```
 
-- **非ブロッキング並列処理**：`run_server.py` は `ThreadPoolExecutor` で JSON-RPC リクエストを並列ディスパッチするため、`forge_invoke` や `forge_wait_stage` の待機中でも UI ポーリング（`forge_app_state`）やユーザーによる途中介入（`forge_app_user_action`）が遅延しません。
+- **非ブロッキング並列処理**：`run_server.py` は `ThreadPoolExecutor` で JSON-RPC リクエストを並列ディスパッチし、`forge_invoke` の非同期実行と `wait_run.py` による自動復帰により UI ポーリング（`forge_app_state`）やユーザーによる途中介入（`forge_app_user_action`）が常に遅延なく応答します。
 - **データ分離**：実行時の Trace とメタデータは Antigravity が割り当てる `${PLUGIN_DATA}` に保存され、ソースリポジトリを汚しません。
 
 <img alt="05" src="../assets/route-05.svg" width="100%" />

@@ -1,7 +1,7 @@
 {
   "name": "codex-forge",
   "displayName": "Codex Forge",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Run local Codex as a native Antigravity subagent.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

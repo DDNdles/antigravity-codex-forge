@@ -17,8 +17,7 @@ This workflow runs strictly in the Gemini ↔ Codex orchestration and bookkeepin
 
 - **`forge_create_run`** (`mode="review_preset"`): Initialize a multi-stage workflow run with explicit `stages`, `acceptance_criteria`, `target_score` (default `9.5`), and optional `git_snapshot`.
 - **`forge_open_panel`**: Open the native live `aux_pane` streaming side pane for `run_id`.
-- **`forge_run_stage`**: Dispatch a stage or revision round on the same persistent `thread_id`.
-- **`forge_wait_stage`**: Resume waiting whenever a long turn returns `status: "running"`.
+- **`forge_run_stage`**: Dispatch a stage or revision round asynchronously on the same persistent `thread_id`; returns immediately with `wait_command`.
 - **`forge_steer`**: Redirect (`steer`) or stop (`interrupt`) an active Codex turn mid-flight.
 - **`forge_search_trace`** / **`forge_read_trace`**: Inspect specific command logs or unified diffs on demand.
 - **`forge_record_review`**: Persist itemized 10-point deductions and stage pass/revise verdict (pure backend bookkeeping, renders no extra UI).
@@ -32,13 +31,13 @@ This workflow runs strictly in the Gemini ↔ Codex orchestration and bookkeepin
 3. **Create Workflow Run & Open Panel**
    - Call **`forge_create_run(title, cwd, goal, stages, mode="review_preset", target_score=9.5, ...)`**.
    - Call **`forge_open_panel(run_id=...)`** so the user can watch Codex stream live in the native side pane.
-4. **Persistent Single-Thread Stage Execution**
-   - Dispatch each stage with **`forge_run_stage(run_id, stage_id, prompt, wait_sec=120)`**.
-   - Every stage and every revision round reuses the exact same persistent `thread_id`.
-   - Resume long turns with **`forge_wait_stage(run_id, wait_sec=120)`** until the turn completes; use **`forge_steer`** anytime mid-turn course correction or interruption is needed.
+4. **Persistent Single-Thread Stage Execution (Reactive Background Wakeup)**
+   - Dispatch each stage with **`forge_run_stage(run_id, stage_id, prompt)`** — returns immediately with `wait_command`.
+   - Run **`run_command(CommandLine=wait_command, WaitMsBeforeAsync=10000, toolSummary="Wait for Codex stage")`** (leave `IsDaemon=false`), then **end your turn** and let Antigravity wake you automatically with the full Verification Receipt when Codex finishes. Never poll or sleep.
+   - Every stage and every revision round reuses the exact same persistent `thread_id`; use **`forge_steer`** anytime mid-turn course correction or interruption is needed.
 5. **Objective Verification & 10-Point Deduction Gating**
    - Never trust self-reported claims alone: inspect the deterministic **Verification Receipt** (`files_touched`, `empty_files`, `missing_files`, `failed_commands`, `suspicious_clues`), read real files/test results directly, and drill down via **`forge_search_trace`** / **`forge_read_trace`** for any red flags.
    - Start from **10.0** and list itemized `{points, location, reason}` deductions, then call **`forge_record_review(run_id, stage_id, score, deductions, verdict, note)`**:
-     - If **`score < target_score`** (`verdict="revise"`): send the exact deduction items and file locations back to the same `stage_id` and `thread_id` via `forge_run_stage` for targeted revision.
+     - If **`score < target_score`** (`verdict="revise"`): send the exact deduction items and file locations back to the same `stage_id` and `thread_id` via `forge_run_stage` + `run_command(wait_command)` for targeted revision.
      - If **`score >= target_score`** (`verdict="pass"`): the stage passes and advances to the next pending stage until all stages complete.
      - **Human early sign-off**: If the user says in chat to accept/advance a stage early, honor it immediately without blocking on 9.5/10.

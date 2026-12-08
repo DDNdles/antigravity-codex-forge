@@ -52,7 +52,7 @@
 | **Continuité de session** | Réinitialisée à chaque appel | Reprise manuelle | **Même `thread_id` persistant sur toute la tâche** |
 | **Contrôle en cours** | Aucun | Arrêt Ctrl+C | **`turn/steer` en direct + `turn/interrupt` immédiat** |
 | **Modèle et permissions** | Édition manuelle de la config | Options CLI | **Cartes natives pour modèles Codex, effort et droits** |
-| **Tâches longues et contexte** | Timeouts MCP / logs massifs | Copier-coller manuel | **Relais `forge_wait_stage` + reçu de vérification + trace à la demande** |
+| **Tâches longues et contexte** | Timeouts MCP / logs massifs | Copier-coller manuel | **Réveil réactif en arrière-plan + reçu de vérification + trace à la demande** |
 
 - **Sous-agent natif par défaut** : `forge_invoke` reprend la sémantique de `invoke_subagent` / `send_message` — omettez `run_id` pour lancer un nouveau sous-agent persistant, ou transmettez un `run_id` existant pour poursuivre le même fil. Les tours se terminent proprement en `completed`, sans entretien imposé ni interface de notation.
 - **Sélecteur de sessions en en-tête et synchronisation de projets** : Cliquez sur `Codex Forge ⌄` pour changer de session ou en créer une nouvelle sans barre latérale imbriquée ; l'écran d'accueil lit automatiquement vos projets Antigravity locaux depuis `~/.gemini/config/projects/*.json` avec recherche instantanée.
@@ -119,7 +119,6 @@ Tous les outils sont exposés sous le serveur MCP `codex-forge_forge` (en plus d
 | --- | --- | --- |
 | `forge_invoke` | **Point d'entrée principal** : lancer ou poursuivre Codex | Sans `run_id` : nouveau sous-agent ; avec `run_id` : suite sur la même `thread_id` |
 | `forge_open_panel` | Ouvrir ou actualiser le panneau latéral | Déclare le point d'entrée `aux_pane` pour le streaming et le chat direct |
-| `forge_wait_stage` | Continuation anti-timeout | Reprend l'attente lorsqu'un tour long renvoie `status: "running"` |
 | `forge_steer` | Réorientation ou arrêt en direct | Envoie `turn/steer` ou stoppe immédiatement via `turn/interrupt` |
 | `forge_search_trace` | Recherche à la demande dans la trace | Filtre les événements persistés par regex, type ou `only_errors` |
 | `forge_read_trace` | Lecture paginée d'événements / diffs | Consulte la sortie complète d'une commande ou un unified diff par `event_id` / `file_path` |

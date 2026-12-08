@@ -624,7 +624,7 @@ class CodexForgeTests(unittest.TestCase):
         self.assertEqual(sc["codex_usage"]["plan_label"], "Plus")
         self.assertEqual(sc["codex_usage"]["buckets"][0]["windows"][0]["remaining_percent"], 68)
 
-    def test_wait_stage_has_no_duplicate_inline_ui_and_icons_rotate(self) -> None:
+    def test_reactive_async_subagent_dispatch_and_wait_run(self) -> None:
         ui_html = ROOT / "ui" / "dist" / "app.html"
         html_text = ui_html.read_text(encoding="utf-8")
         # Chevron and spinner icons MUST emit semantic classes for rotation & spin animations
@@ -635,11 +635,14 @@ class CodexForgeTests(unittest.TestCase):
         tools_resp = mcp.handle_message({"jsonrpc": "2.0", "id": 40, "method": "tools/list", "params": {}})
         tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
 
-        # Only invocation tools expose INLINE_UI_META; wait polling must NOT spawn duplicate inline cards
+        # Official-subagent reactive mode: forge_wait_stage is NOT exposed in tools/list
         self.assertIn("_meta", tools["forge_invoke"])
         self.assertEqual(tools["forge_invoke"]["_meta"]["ui"]["resourceUri"], APP_URI)
-        self.assertNotIn("_meta", tools["forge_wait_stage"])
+        self.assertNotIn("forge_wait_stage", tools)
 
+        # 1. Default forge_invoke dispatches immediately (<0.5s) and returns wait_command
+        self.client.turn_delay_sec = 0.25
+        t0 = time.monotonic()
         inv = mcp.handle_message(
             {
                 "jsonrpc": "2.0",
@@ -651,29 +654,115 @@ class CodexForgeTests(unittest.TestCase):
                         "title": "Inline Check",
                         "cwd": str(self.work_dir),
                         "prompt": "## Verify build\nRun tests and check output",
-                        "wait_sec": 10,
                     },
                 },
             }
         )
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 0.5)
         sc_inv = inv["result"]["structuredContent"]
         self.assertEqual(sc_inv["view_mode"], "inline")
         self.assertEqual(sc_inv["prompt_summary"], "Verify build")
+        self.assertEqual(sc_inv["result"]["status"], "running")
+        wait_cmd = sc_inv["result"]["wait_command"]
+        self.assertIn("wait_run.py", wait_cmd)
+        self.assertIn(sc_inv["run_id"], wait_cmd)
+        self.assertIn("wait_command:", inv["result"]["content"][0]["text"])
 
-        wait = mcp.handle_message(
+        # 2. Executing wait_command as a real background command delivers Verification Receipt for Round 1
+        proc1 = subprocess.run(wait_cmd, shell=True, capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(proc1.returncode, 0, msg=proc1.stderr)
+        self.assertIn("[Verification Receipt]", proc1.stdout)
+        self.assertIn("round=1", proc1.stdout)
+
+        # 3. Follow-up forge_invoke on same run_id reuses thread_id and waits specifically for Round 2
+        inv2 = mcp.handle_message(
             {
                 "jsonrpc": "2.0",
                 "id": 42,
                 "method": "tools/call",
                 "params": {
-                    "name": "forge_wait_stage",
-                    "arguments": {"run_id": sc_inv["run_id"], "wait_sec": 5},
+                    "name": "forge_invoke",
+                    "arguments": {
+                        "run_id": sc_inv["run_id"],
+                        "prompt": "Fix empty file in Round 2",
+                    },
                 },
             }
         )
-        sc_wait = wait["result"]["structuredContent"]
-        self.assertNotIn("view_mode", sc_wait)
-        self.assertEqual(sc_wait["tool"], "forge_wait_stage")
+        sc_inv2 = inv2["result"]["structuredContent"]
+        self.assertEqual(sc_inv2["round"], 2)
+        wait_cmd2 = sc_inv2["result"]["wait_command"]
+        self.assertIn("--round 2", wait_cmd2)
+        proc2 = subprocess.run(wait_cmd2, shell=True, capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(proc2.returncode, 0, msg=proc2.stderr)
+        self.assertIn("[Verification Receipt]", proc2.stdout)
+        self.assertIn("round=2", proc2.stdout)
+        self.assertEqual(len(self.client.thread_starts), 1)
+
+        # 4. wait_run.py exits cleanly (no hang) if the MCP server PID is already dead
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        from server.wait_run import wait_for_run_round
+
+        r_orphan = self.manager.create_run(title="Orphan", cwd=str(self.work_dir))
+        self.store.update_meta(r_orphan["run_id"], lambda m: (m.__setitem__("status", "running"), m.__setitem__("active_round", 1)))
+        orphan_out = wait_for_run_round(
+            self.data_dir,
+            r_orphan["run_id"],
+            "stage-1",
+            1,
+            server_pid=dead_proc.pid,
+            poll_sec=0.05,
+        )
+        self.assertIn("INTERRUPTED", orphan_out)
+
+    def test_startup_optimizations_instant_prompt_and_caches(self) -> None:
+        # 1. run_stage must mark running & append stage_prompt BEFORE slow thread_start finishes
+        started_gate = threading.Event()
+        release_gate = threading.Event()
+        orig_thread_start = self.client.thread_start
+
+        def slow_thread_start(cwd: str, sandbox: str = "workspace-write", model: Optional[str] = None, **kwargs: Any) -> dict[str, Any]:
+            started_gate.set()
+            release_gate.wait(timeout=3.0)
+            return orig_thread_start(cwd, sandbox=sandbox, model=model, **kwargs)
+
+        self.client.thread_start = slow_thread_start  # type: ignore[method-assign]
+        run = self.manager.create_run(title="Fast Feedback", cwd=str(self.work_dir))
+
+        holder: dict[str, Any] = {}
+
+        def _invoke() -> None:
+            holder["res"] = self.manager.run_stage(run["run_id"], "stage-1", "Hello Codex", wait_sec=5.0)
+
+        t = threading.Thread(target=_invoke, daemon=True)
+        t.start()
+        self.assertTrue(started_gate.wait(timeout=2.0))
+
+        # While thread_start is still blocked, UI state ALREADY has status=running & stage_prompt event!
+        snap = self.manager.get_app_state(run_id=run["run_id"], since_seq=0, include_runs=False)
+        self.assertEqual(snap["run"]["status"], "running")
+        self.assertTrue(any(ev["kind"] == "stage_prompt" for ev in snap["events"]))
+
+        release_gate.set()
+        t.join(timeout=5.0)
+        self.assertEqual(holder["res"]["status"], "completed")
+
+        # 2. TraceStore event cache tracks appends and stays consistent across since_seq slices
+        evs_all = self.store.load_events(run["run_id"], since_seq=0)
+        self.assertGreaterEqual(len(evs_all), 2)
+        evs_tail = self.store.load_events(run["run_id"], since_seq=evs_all[0]["seq"])
+        self.assertEqual(len(evs_tail), len(evs_all) - 1)
+        self.assertIsNotNone(self.store.get_event_by_id(run["run_id"], evs_all[0]["event_id"]))
+
+        # 3. _load_ui_html caches reads and invalidates when file changes on disk
+        ui_html = self.data_dir / "cache_test.html"
+        ui_html.write_text("<html>v1</html>", encoding="utf-8")
+        mcp = CodexForgeMcpServer(self.manager, ui_html)
+        self.assertEqual(mcp._load_ui_html(), "<html>v1</html>")
+        ui_html.write_text("<html>v2-updated</html>", encoding="utf-8")
+        self.assertEqual(mcp._load_ui_html(), "<html>v2-updated</html>")
 
 
 if __name__ == "__main__":

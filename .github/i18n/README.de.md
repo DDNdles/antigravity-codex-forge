@@ -52,7 +52,7 @@
 | **Thread-Kontinuität** | Neustart bei jedem Aufruf | Manuelles Fortsetzen | **Persistente `thread_id` über Folgeaufträge hinweg** |
 | **Eingriff während des Laufs** | Nicht möglich | Abbruch per Ctrl+C | **Live-`turn/steer` + sofortiges `turn/interrupt`** |
 | **Modell & Berechtigungen** | Konfigurationsdatei manuell editieren | CLI-Flags | **Native Popovers für Codex-Modelle, Reasoning-Stufe & Rechte** |
-| **Lange Jobs & Kontext** | MCP-Timeouts / Log-Flut | Manuelles Kopieren | **`forge_wait_stage`-Fortsetzung + Prüfbeleg + On-Demand-Trace** |
+| **Lange Jobs & Kontext** | MCP-Timeouts / Log-Flut | Manuelles Kopieren | **Reaktives Hintergrund-Wakeup + Prüfbeleg + On-Demand-Trace** |
 
 - **Standardmäßig nativer Subagent**: `forge_invoke` verhält sich wie Antigravitys `invoke_subagent` / `send_message` — ohne `run_id` startet ein neuer persistenter Codex-Subagent, mit bestehender `run_id` wird derselbe Thread fortgesetzt. Läufe enden sauber im Status `completed`, ohne erzwungene Rückfragen oder Bewertungs-UI.
 - **Header-Sitzungswechsel & Antigravity-Projektsynchronisation**: Über `Codex Forge ⌄` im Kopfbereich lassen sich Subagent-Sitzungen kompakt ohne verschachtelte Seitenleiste wechseln oder neu anlegen; der Startbildschirm liest reale lokale Antigravity-Projekte aus `~/.gemini/config/projects/*.json` samt Live-Suche.
@@ -119,7 +119,6 @@ Alle Tools werden über den MCP-Server `codex-forge_forge` bereitgestellt (App-i
 | --- | --- | --- |
 | `forge_invoke` | **Haupteinstieg**: Codex starten oder fortsetzen | Ohne `run_id` neuer Subagent; mit `run_id` Fortsetzung auf derselben `thread_id` |
 | `forge_open_panel` | Live-Seitenpanel öffnen oder aktualisieren | Bindet den `aux_pane`-Einstieg für Streaming und direkten Chat |
-| `forge_wait_stage` | Timeout-sicheres Weiterwarten | Setzt das Warten fort, wenn lange Läufe `status: "running"` liefern |
 | `forge_steer` | Kurskorrektur oder Abbruch im laufenden Turn | Sendet `turn/steer` oder bricht sofort per `turn/interrupt` ab |
 | `forge_search_trace` | On-Demand-Suche im Trace | Filtert persistierte Events nach Regex, Typ oder `only_errors` |
 | `forge_read_trace` | Seitenweises Lesen von Logs & Diffs | Liest vollständige Befehlsausgaben oder Unified Diffs nach `event_id` / `file_path` |
@@ -147,7 +146,7 @@ server/run_server.py (Nebenläufiger ThreadPool SEP-1865 MCP-App-Stdio-Server)
    └──► ui/dist/app.html            ──► Rechtes aux_pane 1:1 natives Streaming-UI
 ```
 
-- **Blockierfreie Nebenläufigkeit**: `run_server.py` verarbeitet JSON-RPC-Anfragen über einen `ThreadPoolExecutor`, sodass UI-Polling (`forge_app_state`) und Benutzereingriffe (`forge_app_user_action`) auch während langer `forge_invoke`- oder `forge_wait_stage`-Aufrufe verzögerungsfrei reagieren.
+- **Blockierfreie Nebenläufigkeit**: `run_server.py` verarbeitet JSON-RPC-Anfragen über einen `ThreadPoolExecutor`, während `forge_invoke` asynchron startet und über `wait_run.py` reaktiv aufweckt, sodass UI-Polling (`forge_app_state`) und Benutzereingriffe (`forge_app_user_action`) stets verzögerungsfrei reagieren.
 - **Datenisolation**: Laufzeit-Traces werden im von Antigravity verwalteten `${PLUGIN_DATA}`-Verzeichnis abgelegt.
 
 <img alt="05" src="../assets/route-05.svg" width="100%" />
