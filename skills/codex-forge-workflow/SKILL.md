@@ -41,3 +41,13 @@ This workflow runs strictly in the Gemini ↔ Codex orchestration and bookkeepin
      - If **`score < target_score`** (`verdict="revise"`): send the exact deduction items and file locations back to the same `stage_id` and `thread_id` via `forge_run_stage` + `run_command(wait_command)` for targeted revision.
      - If **`score >= target_score`** (`verdict="pass"`): the stage passes and advances to the next pending stage until all stages complete.
      - **Human early sign-off**: If the user says in chat to accept/advance a stage early, honor it immediately without blocking on 9.5/10.
+
+## Execution Efficiency & Anti-Bloat Guardrails
+
+Strict 9.5/10 gating can trigger defensive over-engineering in Codex (dozens of redundant tests, repeated early builds, and 50+ serial inspection commands). Enforce these rules across every stage:
+
+- **Match `reasoning_effort` to the stage**: Pass `reasoning_effort="medium"` for scaffold, boilerplate, locale/UI wiring, packaging, and docs stages; use `"high"` for core architecture/logic or tricky debugging stages. Never default to `xhigh`/`max` unless the user explicitly asks for it.
+- **Prevent test bloat**: Do **not** demand large unit-test suites during early scaffold/foundation stages. Either defer tests to the dedicated verification stage or cap early-stage tests at **≤5–8 focused smoke tests** covering core contracts only (explicitly forbid exhaustive edge-case matrices or per-locale loops unless requested).
+- **Enforce `HARD STOP` stage isolation**: Never write soft escape hatches like *"feel free to..."* or *"unless a quick check is needed"*. When `npm install`, `typecheck`, `vitest`, or `build` belong to a later stage, include: `HARD STOP: Do NOT install or symlink node_modules, do NOT run build/test/pack, and do NOT run web_search in this stage.`
+- **Batch inspections to cut LLM round-trips**: Remind Codex in every stage brief to batch reference file reads/greps into 1–2 commands and run verification checks once after completing the stage's edits rather than after every individual file.
+- **Grade pragmatically**: Deduct points only for real functional, contract, security, or verification defects — **never** deduct for lean, focused test suites when the required behaviors are genuinely verified.

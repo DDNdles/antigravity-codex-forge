@@ -39,3 +39,12 @@ Use local `codex app-server --stdio` through the `codex-forge_forge` MCP App ser
    - Inspect the deterministic **Verification Receipt** delivered when the background waiter finishes (`files_touched`, `failed_commands`, `suspicious_clues`, `codex_reply_excerpt`).
    - Only call **`forge_search_trace`** / **`forge_read_trace`** when you need to inspect a specific failing command output or file diff.
    - Stay in pure native subagent mode: do **not** run Grill-Me interviews, force multi-stage splits, or call `forge_record_review` here. (Only use the separate `codex-forge-workflow` skill if the user explicitly asks for the full multi-stage 10-point deduction workflow.)
+
+## Execution Efficiency & Scope Discipline
+
+High-latency/high-reasoning Codex sessions slow down dramatically when prompts invite dozens of serial shell round-trips or bloated test suites. Always apply these guardrails when briefing Codex:
+
+- **Right-size `reasoning_effort`**: Inherit `high` for complex architecture or hard debugging; pass `reasoning_effort="medium"` for scaffolding, UI/CSS tweaks, docs, or straightforward edits. Reserve `xhigh`/`max` strictly for explicit user requests.
+- **Cap test scope explicitly (anti-over-testing)**: Never leave testing open-ended ("write comprehensive tests"). For scaffolding/foundation tasks, either skip tests until the verification step or cap at **3–8 focused smoke tests** covering only the core contract — explicitly forbid exhaustive edge-case matrices, per-locale loops, or >15 tests unless the user asked for full test coverage.
+- **Minimize serial tool round-trips**: Instruct Codex to **batch read-only inspections** (inspect multiple reference files/patterns in 1–2 commands rather than 20+ single-file reads/greps), finish cohesive file edits before running typecheck/tests once at the end, and **skip `web_search`** unless external live docs are strictly required.
+- **Use `HARD STOP` boundaries, not soft hints**: Avoid vague phrasing like *"feel free to..."* or *"unless a quick check is needed"*. When build, `npm install`, or tests belong to a later step, state explicitly: `HARD STOP: Do NOT install/symlink dependencies, do NOT run build/test/pack, and do NOT modify files outside the listed scope.`
