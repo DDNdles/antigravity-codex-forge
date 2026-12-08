@@ -982,7 +982,7 @@ class CodexForgeApp {
           const ico = isDone
             ? icons.checkCircleMono(14)
             : st.status === "running"
-              ? icons.spinner(13)
+              ? icons.loadingDots(16)
               : `<span class="ag-step-dot-pending"></span>`;
           return `<div class="ag-step-check-row ${st.status === "running" ? "is-active" : ""}">${ico}<span>${escapeHtml(st.title)}</span></div>`;
         })
@@ -1034,7 +1034,7 @@ class CodexForgeApp {
         const label = this.inlinePromptSummary
           ? `Starting Codex · ${this.inlinePromptSummary}`
           : "Starting Codex Subagent…";
-        headBtn.innerHTML = `${icons.spinner(13)}${shimmerText(escapeHtml(label))}${icons.chevronRight(12)}`;
+        headBtn.innerHTML = `${icons.loadingDots(16)}${shimmerText(escapeHtml(label))}${icons.chevronRight(14)}`;
       }
       return;
     }
@@ -1108,7 +1108,7 @@ class CodexForgeApp {
     if (headBtn.dataset.sig !== headSig) {
       headBtn.dataset.sig = headSig;
       const leadIcon = thisRoundRunning
-        ? icons.spinner(13)
+        ? icons.loadingDots(16)
         : isFailed
           ? icons.xCircle(13)
           : icons.subagent(13);
@@ -1122,7 +1122,7 @@ class CodexForgeApp {
               ? `<span class="ag-inline-meta ${isFailed ? "is-err" : ""}">${escapeHtml(metaText)}</span>`
               : ""
         }
-        ${icons.chevronRight(12)}`;
+        ${icons.chevronRight(14)}`;
     }
 
     if (turns.length > 0) {
@@ -1607,11 +1607,21 @@ class CodexForgeApp {
 
   private flashCopied(btn: HTMLElement): void {
     const label = btn.querySelector("span");
-    if (!label) return;
-    const orig = label.textContent;
-    label.textContent = "Copied";
+    if (label) {
+      const orig = label.textContent;
+      label.textContent = "Copied";
+      window.setTimeout(() => {
+        label.textContent = orig;
+      }, 1200);
+      return;
+    }
+    const origIcon = btn.innerHTML;
+    const origTitle = btn.getAttribute("title") || "";
+    btn.innerHTML = icons.check(14);
+    btn.setAttribute("title", "Copied");
     window.setTimeout(() => {
-      label.textContent = orig;
+      btn.innerHTML = origIcon;
+      btn.setAttribute("title", origTitle);
     }, 1200);
   }
 
@@ -2376,7 +2386,7 @@ class CodexForgeApp {
               const status = String(item.status || "").toLowerCase();
               const statusIco =
                 status === "running"
-                  ? icons.spinner(15)
+                  ? icons.loadingDots(16)
                   : status === "failed" || status === "interrupted"
                     ? `<span class="ag-subagent-ico is-err">${icons.xCircle(16)}</span>`
                     : status === "completed" || status === "passed" || status === "user_approved"
@@ -2432,14 +2442,16 @@ class CodexForgeApp {
               : icons.lock(15);
         return `
           <div class="ag-approval-card">
-            <div class="ag-approval-head">
-              <span class="ag-approval-ico">${ico}</span>
-              <span class="ag-approval-title">${escapeHtml(ap.title)}</span>
-            </div>
-            ${ap.detail ? `<pre class="ag-approval-detail">${escapeHtml(ap.detail)}</pre>` : ""}
-            <div class="ag-approval-actions">
-              <button type="button" class="ag-approval-btn is-deny" data-approval-id="${escapeHtml(ap.approval_id)}" data-approval-decision="deny" ${busy ? "disabled" : ""}>Deny</button>
-              <button type="button" class="ag-approval-btn is-allow" data-approval-id="${escapeHtml(ap.approval_id)}" data-approval-decision="allow" ${busy ? "disabled" : ""}>${busy ? "Applying…" : "Allow"}</button>
+            <div class="ag-approval-inner">
+              <div class="ag-approval-head">
+                <span class="ag-approval-ico">${ico}</span>
+                <span class="ag-approval-title">${escapeHtml(ap.title)}</span>
+              </div>
+              ${ap.detail ? `<pre class="ag-approval-detail">${escapeHtml(ap.detail)}</pre>` : ""}
+              <div class="ag-approval-actions">
+                <button type="button" class="ag-approval-btn is-deny" data-approval-id="${escapeHtml(ap.approval_id)}" data-approval-decision="deny" ${busy ? "disabled" : ""}>Deny</button>
+                <button type="button" class="ag-approval-btn is-allow" data-approval-id="${escapeHtml(ap.approval_id)}" data-approval-decision="allow" ${busy ? "disabled" : ""}>${busy ? "Applying…" : "Allow"}</button>
+              </div>
             </div>
           </div>`;
       })
@@ -2511,7 +2523,7 @@ class CodexForgeApp {
         </button>
         ${
           isRunning
-            ? `<span class="ag-status-inline">${icons.spinner(12)}${shimmerText(escapeHtml(r.active_focus || "Working…"))}<span class="ag-dur" id="ag-live-elapsed">${elapsed}</span></span>`
+            ? `<span class="ag-status-inline">${icons.loadingDots(16)}${shimmerText(escapeHtml(r.active_focus || "Working…"))}<span class="ag-dur" id="ag-live-elapsed">${elapsed}</span></span>`
             : ""
         }
       </div>
@@ -2806,7 +2818,7 @@ class CodexForgeApp {
         const text = String(isSteer ? p.payload?.message || p.summary : p.payload?.prompt || "").trim();
         const isLong = text.length > 260 || text.split("\n").length > 4;
         const relTime = formatRelativeTime(p.tsMs, this.serverOffsetMs);
-        promptSlot.innerHTML = `<div class="ag-user-turn" data-raw-text="${escapeHtml(text)}"><div class="ag-user-bubble ${isSteer ? "is-steer" : ""}">${isSteer ? `<div class="ag-user-tag">Steer</div>` : ""}<div class="ag-user-text ${isLong ? "ag-user-text-clamped" : ""}">${escapeHtml(text)}</div>${isLong ? `<button type="button" class="ag-user-expand-btn" data-toggle-prompt="1">Show full prompt</button>` : ""}</div><div class="ag-user-foot">${relTime ? `<span>${escapeHtml(relTime)}</span>` : ""}<button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy prompt">${icons.copy(12)}</button></div></div>`;
+        promptSlot.innerHTML = `<div class="ag-user-turn" data-raw-text="${escapeHtml(text)}"><div class="ag-user-bubble ${isSteer ? "is-steer" : ""}"><div class="ag-user-inner">${isSteer ? `<div class="ag-user-tag">Steer</div>` : ""}<div class="ag-user-text ${isLong ? "ag-user-text-clamped" : ""}">${escapeHtml(text)}</div>${isLong ? `<button type="button" class="ag-user-expand-btn" data-toggle-prompt="1">Show full prompt</button>` : ""}</div></div><div class="ag-user-foot">${relTime ? `<span>${escapeHtml(relTime)}</span>` : ""}<button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy prompt">${icons.copy(12)}</button></div></div>`;
       }
     } else if (turn.prompt && compactInline) {
       const p = turn.prompt;
@@ -2887,9 +2899,9 @@ class CodexForgeApp {
         headLine.dataset.sig = headSig;
         headLine.innerHTML = `
           <button type="button" class="ag-disc-row" data-toggle-acc="${escapeHtml(workAccKey)}">
-            ${turn.workHasLive ? icons.spinner(12) : ""}
+            ${turn.workHasLive ? icons.loadingDots(16) : ""}
             ${shimmerLabel(workLabel, turn.workHasLive)}
-            ${icons.chevronRight(11)}
+            ${icons.chevronRight(14)}
           </button>
           ${stepsPillHtml}`;
       }
@@ -2907,7 +2919,7 @@ class CodexForgeApp {
                   const ico = c.done
                     ? icons.checkCircleMono(14)
                     : c.active
-                      ? icons.spinner(13)
+                      ? icons.loadingDots(16)
                       : `<span class="ag-step-dot-pending"></span>`;
                   return `<div class="ag-step-check-row ${c.active ? "is-active" : ""}">${ico}<span>${escapeHtml(c.title)}</span></div>`;
                 })
@@ -3043,7 +3055,7 @@ class CodexForgeApp {
       btn.innerHTML = `
         ${shimmerLabel(label, st.isLive)}
         ${st.isLive && st.itemId ? `<span class="ag-dur" id="ag-live-dur-${escapeHtml(st.itemId)}"></span>` : ""}
-        ${icons.chevronRight(11)}`;
+        ${icons.chevronRight(14)}`;
     }
 
     const body = thoughtEl.querySelector<HTMLElement>("[data-thought-body]")!;
@@ -3101,9 +3113,9 @@ class CodexForgeApp {
     if (btn.dataset.sig !== btnSig) {
       btn.dataset.sig = btnSig;
       btn.innerHTML = `
-        ${grp.hasLive ? icons.spinner(12) : ""}
+        ${grp.hasLive ? icons.loadingDots(16) : ""}
         ${shimmerLabel(label, grp.hasLive)}
-        ${icons.chevronRight(11)}`;
+        ${icons.chevronRight(14)}`;
     }
 
     const rowsHost = wrap.querySelector<HTMLElement>("[data-grp-rows]")!;
@@ -3156,7 +3168,7 @@ class CodexForgeApp {
                       <span class="ag-term-cwd" data-term-cwd="1"></span>
                       <span class="ag-term-cmd-body" data-term-cmd="1"></span>
                     </div>
-                    <button type="button" class="ag-code-copy ag-term-copy" data-copy-code="1" title="Copy output">${icons.copy(12)}<span>Copy</span></button>
+                    <button type="button" class="ag-code-copy ag-term-copy" data-copy-code="1" title="Copy output" aria-label="Copy output">${icons.copy(14)}</button>
                     <pre class="ag-term-pre" data-term-pre="1"></pre>
                     <div class="ag-term-foot" data-term-foot="1" style="display:none"></div>
                   </div>
@@ -3176,11 +3188,11 @@ class CodexForgeApp {
       if (rowBtn.dataset.sig !== rowSig) {
         rowBtn.dataset.sig = rowSig;
         rowBtn.innerHTML = `
-          ${st.isLive ? icons.spinner(12) : ""}
+          ${st.isLive ? icons.taskRunning(16) : ""}
           ${shimmerLabel(verb, st.isLive, "ag-tool-verb")}
           ${fileBadge}
           ${target ? `<span class="ag-tool-target" title="${escapeHtml(disp.cleanCmd || target)}">${escapeHtml(target)}${exitSuffix ? `<span class="ag-tool-verb">${escapeHtml(exitSuffix)}</span>` : ""}</span>` : ""}
-          ${showRowChevron ? icons.chevronRight(11) : ""}
+          ${showRowChevron ? icons.chevronRight(14) : ""}
           ${st.isLive && st.itemId ? `<span class="ag-tool-meta-right"><span class="ag-dur" id="ag-live-dur-${escapeHtml(st.itemId)}"></span></span>` : ""}`;
       }
 
@@ -3276,11 +3288,11 @@ class CodexForgeApp {
       el.innerHTML = `
         <div class="ag-tool-step ${isOpen ? "is-open" : ""}" data-acc-container="1">
           <button type="button" class="ag-tool-row" data-toggle-acc="${escapeHtml(key)}">
-            ${st.isLive ? icons.spinner(13) : ""}
+            ${st.isLive ? icons.loadingDots(16) : ""}
             ${shimmerLabel(verb, st.isLive, "ag-tool-verb")}
             ${firstPath ? fileTypeIcon(firstPath) : ""}
             ${target ? `<span class="ag-tool-target">${escapeHtml(target)}</span>` : ""}
-            ${icons.chevronRight(12)}
+            ${icons.chevronRight(14)}
             <span class="ag-tool-meta-right">
               ${totalAdd || totalDel ? `<span class="ag-diff-stat-add">+${totalAdd}</span><span class="ag-diff-stat-del">-${totalDel}</span>` : ""}
             </span>
@@ -3306,7 +3318,7 @@ class CodexForgeApp {
     el.innerHTML = `
       <div class="ag-tool-step ${isOpen ? "is-open" : ""}" data-acc-container="1">
         <button type="button" class="ag-tool-row" data-toggle-acc="${escapeHtml(key)}">
-          ${st.isLive ? icons.spinner(12) : ""}
+          ${st.isLive ? icons.loadingDots(16) : ""}
           ${shimmerLabel(verb, st.isLive, "ag-tool-verb")}
           ${target ? `<span class="ag-tool-target">${escapeHtml(target)}</span>` : ""}
         </button>
@@ -3411,7 +3423,7 @@ class CodexForgeApp {
         <button type="button" class="ag-disc-row" data-toggle-acc="${escapeHtml(st.key)}" style="${hasWarn ? "color:var(--ag-warn)" : ""}">
           ${hasWarn ? icons.alert(13) : ""}
           <span class="ag-disc-label">${escapeHtml(label)}</span>
-          ${icons.chevronRight(11)}
+          ${icons.chevronRight(14)}
         </button>
         <div class="ag-accordion-body">
           <div class="ag-accordion-inner">
@@ -3439,7 +3451,7 @@ class CodexForgeApp {
     const msg = String(st.payload?.message || st.summary);
     return `
       <div class="ag-banner error">
-        ${icons.alert(13)}
+        ${icons.alert(16)}
         <span>${escapeHtml(msg)}</span>
       </div>`;
   }

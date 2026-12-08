@@ -108,6 +108,21 @@ export const icons = {
   visibility: (size = 16) => MS(`<path d="${P.visibility}"/>`, size),
   lock: (size = 16) => MS(`<path d="${P.lock}"/>`, size),
   arrowDown: (size = 14) => MS(`<path d="${P.arrow_downward}"/>`, size),
+  /** Native status-loading-spinner: 2×2 agentStateDot grid (1.4s stagger). */
+  loadingDots: (size = 16) => {
+    const dot = Math.max(3, Math.round(size / 4));
+    const gap = Math.max(2, Math.round(size / 8));
+    const delays = ["0s", "-1.05s", "-0.35s", "-0.7s"];
+    return `<span class="ag-loading-dots" aria-hidden="true" style="width:${size}px;height:${size}px;grid-template-columns:repeat(2, ${dot}px);gap:${gap}px">${delays
+      .map(
+        (d) =>
+          `<span class="ag-loading-dot" style="width:${dot}px;height:${dot}px;animation-delay:${d}"></span>`
+      )
+      .join("")}</span>`;
+  },
+  /** Native status-task-running: `>_` with the blinking agentStateCaret. */
+  taskRunning: (size = 16) =>
+    `<svg class="ag-ico ag-task-running" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.7 5.2L6.7 8L3.7 10.8"/><path class="ag-task-caret" d="M8.3 10.8H12.3"/></svg>`,
   spinner: (size = 14) => MS(`<path d="${P.progress_activity}"/>`, size, "ag-ico ag-spinner"),
   check: (size = 14) => MS(`<path d="${P.check}"/>`, size),
   close: (size = 14) => MS(`<path d="${P.close}"/>`, size),

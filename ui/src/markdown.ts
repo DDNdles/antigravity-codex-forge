@@ -255,14 +255,13 @@ function parseMarkdownBlocks(source: string): MdBlock[] {
         raw: rawBlock,
         render: (streamingLast) => {
           const highlighted = highlightCode(rawCode, lang);
-          const cursor = streamingLast && !closed ? `<span class="ag-stream-cursor"></span>` : "";
           return (
             `<div class="ag-code-block">` +
               `<div class="ag-code-header">` +
                 `<span class="ag-code-lang">${escapeHtml(lang)}</span>` +
-                `<button type="button" class="ag-code-copy" data-copy-code="1" title="Copy code">${icons.copy(12)}<span>Copy</span></button>` +
+                `<button type="button" class="ag-code-copy" data-copy-code="1" title="Copy code" aria-label="Copy code">${icons.copy(14)}</button>` +
               `</div>` +
-              `<pre class="ag-code-pre"><code>${highlighted}${cursor}</code></pre>` +
+              `<pre class="ag-code-pre"><code>${highlighted}</code></pre>` +
             `</div>`
           );
         },
@@ -284,7 +283,7 @@ function parseMarkdownBlocks(source: string): MdBlock[] {
       blocks.push({
         raw: line,
         render: (streamingLast) =>
-          `<h${level} class="ag-md-h${level}">${renderInline(content)}${streamingLast ? `<span class="ag-stream-cursor"></span>` : ""}</h${level}>`,
+          `<h${level} class="ag-md-h${level}">${renderInline(content)}</h${level}>`,
       });
       i++;
       continue;
@@ -309,7 +308,7 @@ function parseMarkdownBlocks(source: string): MdBlock[] {
       blocks.push({
         raw: rawBlock,
         render: (streamingLast) =>
-          `<blockquote class="ag-md-quote">${qLines.map(renderInline).join("<br/>")}${streamingLast ? `<span class="ag-stream-cursor"></span>` : ""}</blockquote>`,
+          `<blockquote class="ag-md-quote">${qLines.map(renderInline).join("<br/>")}</blockquote>`,
       });
       continue;
     }
@@ -363,8 +362,7 @@ function parseMarkdownBlocks(source: string): MdBlock[] {
         render: (streamingLast) =>
           `<ul class="ag-md-list">${itemLines
             .map((txt, idx) => {
-              const cur = streamingLast && idx === itemLines.length - 1 ? `<span class="ag-stream-cursor"></span>` : "";
-              return `<li>${renderInline(txt)}${cur}</li>`;
+              return `<li>${renderInline(txt)}</li>`;
             })
             .join("")}</ul>`,
       });
@@ -385,8 +383,7 @@ function parseMarkdownBlocks(source: string): MdBlock[] {
         render: (streamingLast) =>
           `<ol class="ag-md-list ag-md-olist">${itemLines
             .map((txt, idx) => {
-              const cur = streamingLast && idx === itemLines.length - 1 ? `<span class="ag-stream-cursor"></span>` : "";
-              return `<li>${renderInline(txt)}${cur}</li>`;
+              return `<li>${renderInline(txt)}</li>`;
             })
             .join("")}</ol>`,
       });
@@ -412,7 +409,7 @@ function parseMarkdownBlocks(source: string): MdBlock[] {
     blocks.push({
       raw: rawBlock,
       render: (streamingLast) =>
-        `<p class="ag-md-p">${pLines.map(renderInline).join("<br/>")}${streamingLast ? `<span class="ag-stream-cursor"></span>` : ""}</p>`,
+        `<p class="ag-md-p">${pLines.map(renderInline).join("<br/>")}</p>`,
     });
   }
 
@@ -423,7 +420,7 @@ function parseMarkdownBlocks(source: string): MdBlock[] {
 export function renderMarkdown(source: string, streaming = false): string {
   const blocks = parseMarkdownBlocks(source);
   if (blocks.length === 0) {
-    return streaming ? `<span class="ag-stream-cursor"></span>` : "";
+    return "";
   }
   return blocks.map((b, idx) => b.render(streaming && idx === blocks.length - 1)).join("");
 }
@@ -440,7 +437,7 @@ export function patchStreamingMarkdown(host: HTMLElement, source: string, stream
     const emptySig = streaming ? "__stream_empty__" : "__empty__";
     if (host.dataset.mdSig !== emptySig) {
       host.dataset.mdSig = emptySig;
-      host.innerHTML = streaming ? `<div class="ag-md-block"><span class="ag-stream-cursor"></span></div>` : "";
+      host.innerHTML = "";
     }
     return;
   }

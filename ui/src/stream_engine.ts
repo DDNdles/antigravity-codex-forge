@@ -27,12 +27,9 @@ export class StreamRevealEngine {
   ): void {
     const existing = this.slots.get(key);
     if (!existing) {
-      // If reopening panel mid-stream on a long block, reveal smoothly from the last ~64 chars
-      const initialLen = instant
-        ? targetText.length
-        : targetText.length > 220
-          ? Math.max(0, targetText.length - 64)
-          : 0;
+      // Native renders whatever has already arrived when the view mounts;
+      // only subsequent deltas are paced.
+      const initialLen = targetText.length;
       const slot: StreamSlot = {
         target: targetText,
         displayedLen: initialLen,
