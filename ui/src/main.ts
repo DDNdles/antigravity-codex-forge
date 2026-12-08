@@ -32,19 +32,19 @@ import type {
 // ---------------------------------------------------------------------------
 
 function formatWorkedDuration(ms?: number | null): string {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "";
   const sec = Math.max(1, Math.round(ms / 1000));
   if (sec < 60) return `${sec}s`;
   const m = Math.round(sec / 60);
   return `${m}m`;
 }
 
-function formatShortDuration(ms?: number | null): string {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const sec = ms / 1000;
-  if (sec < 60) return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)}s`;
-  return `${Math.round(sec / 60)}m`;
+function formatLiveDuration(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 1000) return "";
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  return `${m}m`;
 }
 
 function formatRelativeTime(tsMs?: number | null, serverOffsetMs = 0): string {
@@ -344,10 +344,62 @@ interface UnifiedStep {
   startedAtMs?: number;
 }
 
+type ThoughtWorkBlock = {
+  type: "thought";
+  key: string;
+  steps: UnifiedStep[];
+  isLive: boolean;
+  totalDurationMs: number;
+  completedDurationMs: number;
+  liveItemId?: string;
+  liveStartedAtMs?: number;
+  combinedText: string;
+};
+
 type WorkSubBlock =
   | { type: "activity_group"; key: string; steps: UnifiedStep[]; hasLive: boolean; hasError: boolean }
-  | { type: "thought"; key: string; step: UnifiedStep }
+  | ThoughtWorkBlock
   | { type: "commentary"; key: string; step: UnifiedStep };
+
+function mergeThoughtSteps(steps: UnifiedStep[]): ThoughtWorkBlock {
+  const first = steps[0];
+  let isLive = false;
+  let totalDurationMs = 0;
+  let completedDurationMs = 0;
+  let liveItemId: string | undefined;
+  let liveStartedAtMs: number | undefined;
+  const textParts: string[] = [];
+
+  for (const st of steps) {
+    const dur = Math.max(0, Number(st.payload?.duration_ms || 0));
+    if (st.isLive) {
+      isLive = true;
+      liveItemId = st.itemId || liveItemId;
+      liveStartedAtMs = st.startedAtMs || liveStartedAtMs;
+    } else {
+      completedDurationMs += dur;
+    }
+    totalDurationMs += dur;
+    const summaryArr: string[] = Array.isArray(st.payload?.summary) ? st.payload.summary : [];
+    const contentArr: string[] = Array.isArray(st.payload?.content) ? st.payload.content : [];
+    for (const part of [...summaryArr, ...contentArr]) {
+      const cleaned = String(part || "").trim();
+      if (cleaned) textParts.push(cleaned);
+    }
+  }
+
+  return {
+    type: "thought",
+    key: `thought:${first.key}`,
+    steps,
+    isLive,
+    totalDurationMs,
+    completedDurationMs,
+    liveItemId,
+    liveStartedAtMs,
+    combinedText: textParts.join("\n\n"),
+  };
+}
 
 interface TurnSegment {
   key: string;
@@ -472,8 +524,12 @@ function buildNativeTurns(
         });
         workBlocks.push({ type: "activity_group", key: `grp:${grp[0].key}`, steps: grp, hasLive, hasError });
       } else if (s.kind === "reasoning") {
-        workBlocks.push({ type: "thought", key: s.key, step: s });
-        i++;
+        const rSteps: UnifiedStep[] = [];
+        while (i < workRaw.length && workRaw[i].kind === "reasoning") {
+          rSteps.push(workRaw[i]);
+          i++;
+        }
+        workBlocks.push(mergeThoughtSteps(rSteps));
       } else {
         workBlocks.push({ type: "commentary", key: s.key, step: s });
         i++;
@@ -639,7 +695,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.8" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.9" }, {});
     this.setupSdkHandlers();
   }
 
@@ -995,19 +1051,22 @@ class CodexForgeApp {
       if (!this.run || this.run.status !== "running") return;
       const nowServer = Date.now() + this.serverOffsetMs;
       if (this.run.turn_started_at_ms) {
-        const elapsed = formatWorkedDuration(Math.max(0, nowServer - this.run.turn_started_at_ms));
+        const elapsed = formatLiveDuration(Math.max(0, nowServer - this.run.turn_started_at_ms));
         const el = document.getElementById("ag-live-elapsed");
-        if (el) el.textContent = elapsed;
+        if (el && el.textContent !== elapsed) el.textContent = elapsed;
         const inlineEl = document.getElementById("ag-inline-elapsed");
-        if (inlineEl) inlineEl.textContent = elapsed;
+        if (inlineEl && inlineEl.textContent !== elapsed) inlineEl.textContent = elapsed;
       }
       for (const item of this.liveItems) {
         const durEl = document.getElementById(`ag-live-dur-${item.item_id}`);
         if (durEl && item.started_at_ms) {
-          durEl.textContent = formatShortDuration(Math.max(0, nowServer - item.started_at_ms));
+          const baseMs = Number(durEl.dataset.baseMs || 0);
+          const startedMs = Number(durEl.dataset.startedMs || item.started_at_ms);
+          const next = formatLiveDuration(baseMs + Math.max(0, nowServer - startedMs));
+          if (durEl.textContent !== next) durEl.textContent = next;
         }
       }
-    }, 200);
+    }, 500);
   }
 
   // ---------------------------------------------------------------------------
@@ -1111,7 +1170,7 @@ class CodexForgeApp {
     const nowServer = Date.now() + this.serverOffsetMs;
     const elapsed =
       r.turn_started_at_ms && thisRoundRunning
-        ? formatWorkedDuration(Math.max(0, nowServer - r.turn_started_at_ms))
+        ? formatLiveDuration(Math.max(0, nowServer - r.turn_started_at_ms))
         : "";
 
     const promptText = extractPromptSummary(this.inlinePromptSummary, 60);
@@ -1276,8 +1335,8 @@ class CodexForgeApp {
                       <span class="ag-pill-ico" id="ag-sandbox-ico">${icons.permissions(14)}</span><span id="ag-sandbox-text">Auto</span>${icons.chevronDown(14)}
                     </button>
                     <button type="button" class="ag-ctx-ring" id="ag-ctx-ring" aria-label="Context window"></button>
-                    <button type="button" class="ag-stop-btn" id="ag-stop-btn" style="display:none" title="Interrupt Codex">
-                      ${icons.stop(10)}
+                    <button type="button" class="ag-stop-btn" id="ag-stop-btn" style="display:none" title="Stop Codex">
+                      ${icons.stop(11)}
                     </button>
                     <button type="button" class="ag-send-btn" id="ag-send-btn" title="Send" disabled>
                       ${icons.sendRight(16)}
@@ -2432,32 +2491,62 @@ class CodexForgeApp {
       </div>`;
   }
 
+  /** Compute accurate context window occupancy from per-turn `tokenUsage.last`. */
+  private getContextWindowMetrics(): {
+    used: number;
+    win: number;
+    cached: number;
+    active: number;
+    free: number;
+    pct: number;
+    ratio: number;
+    cumulativeTotal: number;
+    isLegacyTotal: boolean;
+  } {
+    const tu = this.run?.token_usage || {};
+    const winRaw = Number(tu.context_window || 0);
+    const win = winRaw > 0 ? winRaw : 200000;
+    const rawUsed = Number(tu.context_used_tokens ?? tu.total_tokens ?? 0);
+    const isLegacyTotal = tu.source !== "last" && rawUsed > win;
+    const used = Math.max(0, rawUsed);
+    const clampedUsed = Math.min(used, win);
+    const rawCached = Math.max(0, Number(tu.cached_input_tokens || 0));
+    const cached = isLegacyTotal
+      ? Math.min(clampedUsed, Math.round((rawCached / Math.max(1, used)) * clampedUsed))
+      : Math.min(clampedUsed, rawCached);
+    const active = Math.max(0, clampedUsed - cached);
+    const free = Math.max(0, win - clampedUsed);
+    const ratio = win > 0 ? Math.max(0, Math.min(1, clampedUsed / win)) : 0;
+    const pct = Math.min(100, Math.round(ratio * 100));
+    const cumulativeTotal = Math.max(0, Number(tu.cumulative_total_tokens || 0));
+    return { used, win, cached, active, free, pct, ratio, cumulativeTotal, isLegacyTotal };
+  }
+
   /** Native "Context Window" popover (+ Codex Subscription Usage when available). */
   private ctxMenuHtml(): string {
-    const tu = this.run?.token_usage || {};
-    const used = Number(tu.total_tokens || 0);
-    const win = Number(tu.context_window || 200000);
-    const cached = Number(tu.cached_input_tokens || 0);
-    const conv = Math.max(0, used - cached);
-    const free = Math.max(0, win - used);
-    const pct = win > 0 ? Math.min(100, Math.round((used / win) * 100)) : 0;
-    const segPct = (n: number) => (win > 0 ? ((n / win) * 100).toFixed(2) : "0");
+    const m = this.getContextWindowMetrics();
+    const segPct = (n: number) => (m.win > 0 ? Math.min(100, (n / m.win) * 100).toFixed(2) : "0");
     const tok = (n: number) => formatTokens(n) || "0";
+    const usedDisplay = m.isLegacyTotal ? Math.min(m.used, m.win) : m.used;
+    const noteText =
+      m.cumulativeTotal > usedDisplay
+        ? `Session total: ${tok(m.cumulativeTotal)} tokens · Context reflects latest turn.`
+        : "Counts reflect the latest Codex turn's context window.";
     return `
       <div class="ag-popover is-right ag-ctx-pop" role="dialog" aria-label="Context window">
         <div class="ag-ctx-section">
           <div class="ag-ctx-title">Context Window</div>
-          <div class="ag-ctx-row"><span>${pct}% used</span><span class="ag-ctx-tokens">${tok(used)} of ${tok(win)} tokens</span></div>
+          <div class="ag-ctx-row"><span>${m.pct}% used</span><span class="ag-ctx-tokens">${tok(usedDisplay)} of ${tok(m.win)} tokens</span></div>
           <div class="ag-ctx-bar">
-            <div style="width:${segPct(cached)}%;background:color-mix(in srgb, var(--ag-fg) 70%, transparent)"></div>
-            <div style="width:${segPct(conv)}%;background:color-mix(in srgb, var(--ag-fg) 40%, transparent)"></div>
+            <div style="width:${segPct(m.cached)}%;background:color-mix(in srgb, var(--ag-fg) 70%, transparent)"></div>
+            <div style="width:${segPct(m.active)}%;background:color-mix(in srgb, var(--ag-fg) 40%, transparent)"></div>
           </div>
           <dl class="ag-ctx-legend">
-            <span class="ag-ctx-dot is-instr"></span><dt>Instructions and tools</dt><dd>${tok(cached)}</dd>
-            <span class="ag-ctx-dot is-conv"></span><dt>Conversation</dt><dd>${tok(conv)}</dd>
-            <span class="ag-ctx-dot is-free"></span><dt>Free</dt><dd>${tok(free)}</dd>
+            <span class="ag-ctx-dot is-instr"></span><dt>Cached input</dt><dd>${tok(m.cached)}</dd>
+            <span class="ag-ctx-dot is-conv"></span><dt>Active context</dt><dd>${tok(m.active)}</dd>
+            <span class="ag-ctx-dot is-free"></span><dt>Free</dt><dd>${tok(m.free)}</dd>
           </dl>
-          <p class="ag-ctx-note">Counts update as Codex streams this conversation.</p>
+          <p class="ag-ctx-note">${escapeHtml(noteText)}</p>
         </div>
         ${this.codexUsageSectionHtml()}
       </div>`;
@@ -2615,16 +2704,12 @@ class CodexForgeApp {
     }
 
     const r = this.run;
-    const isRunning = r.status === "running";
-    const nowServer = Date.now() + this.serverOffsetMs;
-    const elapsed = r.turn_started_at_ms && isRunning ? formatWorkedDuration(nowServer - r.turn_started_at_ms) : "";
-
     const wsMode = String(r.workspace_mode || "inherit");
     const wsBadge =
       wsMode === "share" || wsMode === "branch"
         ? `<span class="ag-ws-badge" title="${escapeHtml(r.workspace_branch ? `${wsMode}: ${r.workspace_branch} (${r.cwd})` : `${wsMode}: ${r.cwd}`)}">${escapeHtml(wsMode)}</span>`
         : "";
-    const sig = `${r.run_id}|${r.title}|${r.status}|${r.active_focus}|${wsMode}|${this.settingsOpen ? 1 : 0}|${this.sessionsMenuOpen ? 1 : 0}|${count}|${isZh ? "zh" : "en"}`;
+    const sig = `${r.run_id}|${r.title}|${wsMode}|${this.settingsOpen ? 1 : 0}|${this.sessionsMenuOpen ? 1 : 0}|${count}|${isZh ? "zh" : "en"}`;
     if (hdr.dataset.sig === sig) return;
     hdr.dataset.sig = sig;
 
@@ -2635,11 +2720,6 @@ class CodexForgeApp {
           ${wsBadge}
           <span class="ag-session-trigger-chev">${icons.chevronDown(14)}</span>
         </button>
-        ${
-          isRunning
-            ? `<span class="ag-status-inline">${icons.loadingDots(16)}${shimmerText(escapeHtml(r.active_focus || "Working…"))}<span class="ag-dur" id="ag-live-elapsed">${elapsed}</span></span>`
-            : ""
-        }
       </div>
       <div class="ag-header-actions">
         <button type="button" class="ag-icon-btn ${this.settingsOpen ? "is-active" : ""}" id="ag-settings-toggle" aria-expanded="${this.settingsOpen}" aria-haspopup="menu" title="${settingsTitle}" aria-label="${settingsTitle}">${icons.settings(15)}</button>
@@ -3008,11 +3088,35 @@ class CodexForgeApp {
             active: st.status === "running",
           }));
 
-    if (turn.workBlocks.length > 0 || checklistItems.length > 0) {
+    const turnIsRunning = isLatestTurn && this.run?.status === "running";
+    const hasFinalAnswer = turn.finalMessages.length > 0 && !turn.finalMessages.every((m) => m.isLive && !m.payload?.text);
+    const workIsLive = turn.workHasLive || (turnIsRunning && !hasFinalAnswer);
+    const nowServer = Date.now() + this.serverOffsetMs;
+    const liveElapsed =
+      workIsLive && this.run?.turn_started_at_ms
+        ? formatLiveDuration(Math.max(0, nowServer - this.run.turn_started_at_ms))
+        : "";
+
+    if (turn.workBlocks.length === 0 && checklistItems.length === 0 && workIsLive) {
+      const statusLabel = this.run?.active_focus || "Thinking…";
+      const liveSig = `pending-live|${statusLabel}`;
+      if (workSlot.dataset.liveSig !== liveSig) {
+        workSlot.dataset.liveSig = liveSig;
+        workSlot.innerHTML = `
+          <div class="ag-live-status-row">
+            ${icons.loadingDots(16)}
+            ${shimmerLabel(statusLabel, true)}
+            <span class="ag-dur" id="ag-live-elapsed">${liveElapsed}</span>
+          </div>`;
+      } else {
+        const el = workSlot.querySelector<HTMLElement>("#ag-live-elapsed");
+        if (el && el.textContent !== liveElapsed) el.textContent = liveElapsed;
+      }
+    } else if (turn.workBlocks.length > 0 || checklistItems.length > 0) {
+      workSlot.dataset.liveSig = "";
       const workAccKey = `work:${turn.key}`;
-      const hasFinalAnswer = turn.finalMessages.length > 0 && !turn.finalMessages.every((m) => m.isLive && !m.payload?.text);
       // Native Antigravity rule: open while running; smoothly collapses to "Worked for Xs >" once final answer arrives!
-      const defaultOpen = turn.workHasLive || !hasFinalAnswer;
+      const defaultOpen = workIsLive || !hasFinalAnswer;
       const isOpen = this.userToggledKeys.has(workAccKey) ? (this.openMap.get(workAccKey) ?? defaultOpen) : defaultOpen;
 
       let workEl = workSlot.querySelector<HTMLElement>(".ag-work-block");
@@ -3037,7 +3141,7 @@ class CodexForgeApp {
 
       const headLine = workEl.querySelector<HTMLElement>("[data-work-head]")!;
       const durText = formatWorkedDuration(turn.workDurationMs);
-      const workLabel = turn.workHasLive
+      const workLabel = workIsLive
         ? this.run?.active_focus || "Working…"
         : durText
           ? `Worked for ${durText}`
@@ -3052,17 +3156,21 @@ class CodexForgeApp {
              </button>`
           : "";
 
-      const headSig = `${turn.workHasLive}|${workLabel}|${doneCount}/${checklistItems.length}`;
+      const headSig = `${workIsLive}|${workLabel}|${doneCount}/${checklistItems.length}`;
       headLine.classList.toggle("has-steps-pill", checklistItems.length > 0);
       if (headLine.dataset.sig !== headSig) {
         headLine.dataset.sig = headSig;
         headLine.innerHTML = `
           <button type="button" class="ag-disc-row" data-toggle-acc="${escapeHtml(workAccKey)}">
-            ${turn.workHasLive ? icons.loadingDots(16) : ""}
-            ${shimmerLabel(workLabel, turn.workHasLive)}
+            ${workIsLive ? icons.loadingDots(16) : ""}
+            ${shimmerLabel(workLabel, workIsLive)}
+            ${workIsLive ? `<span class="ag-dur" id="ag-live-elapsed">${liveElapsed}</span>` : ""}
             ${icons.chevronRight(14)}
           </button>
           ${stepsPillHtml}`;
+      } else if (workIsLive) {
+        const el = headLine.querySelector<HTMLElement>("#ag-live-elapsed");
+        if (el && el.textContent !== liveElapsed) el.textContent = liveElapsed;
       }
 
       // Checklist Card (matches Screenshot 6!)
@@ -3093,6 +3201,7 @@ class CodexForgeApp {
       const childrenHost = workEl.querySelector<HTMLElement>("[data-work-children]")!;
       this.patchWorkBlocks(childrenHost, turn.workBlocks, activeStreamKeys, compactInline);
     } else if (workSlot.innerHTML) {
+      workSlot.dataset.liveSig = "";
       workSlot.innerHTML = "";
     }
 
@@ -3160,7 +3269,7 @@ class CodexForgeApp {
       }
 
       if (blk.type === "thought") {
-        this.patchThoughtElement(el, blk.step, activeStreamKeys, compactInline);
+        this.patchThoughtElement(el, blk, activeStreamKeys, compactInline);
       } else if (blk.type === "activity_group") {
         this.patchNativeGroupElement(el, blk, activeStreamKeys);
       } else {
@@ -3177,16 +3286,14 @@ class CodexForgeApp {
 
   private patchThoughtElement(
     el: HTMLElement,
-    st: UnifiedStep,
+    blk: ThoughtWorkBlock,
     activeStreamKeys: Set<string>,
     compactInline: boolean
   ): void {
-    const key = st.key;
-    const summaryParts: string[] = Array.isArray(st.payload?.summary) ? st.payload.summary : [];
-    const contentParts: string[] = Array.isArray(st.payload?.content) ? st.payload.content : [];
-    const combined = [...summaryParts, ...contentParts].filter(Boolean).join("\n\n");
+    const key = blk.key;
+    const combined = blk.combinedText;
 
-    const defaultOpen = st.isLive;
+    const defaultOpen = blk.isLive;
     const isOpen = this.userToggledKeys.has(key) ? (this.openMap.get(key) ?? defaultOpen) : defaultOpen;
 
     let thoughtEl = el.querySelector<HTMLElement>(".ag-thought");
@@ -3206,22 +3313,34 @@ class CodexForgeApp {
     }
 
     const btn = thoughtEl.querySelector<HTMLElement>(".ag-disc-row")!;
-    const durStr = !st.isLive && st.payload?.duration_ms ? formatWorkedDuration(st.payload.duration_ms) : "";
-    const label = st.isLive ? "Thinking" : durStr ? `Thought for ${durStr}` : st.summary || "Thought";
-    const btnSig = `${st.isLive}|${label}`;
+    const durStr = !blk.isLive && blk.totalDurationMs > 0 ? formatWorkedDuration(blk.totalDurationMs) : "";
+    const label = blk.isLive ? "Thinking" : durStr ? `Thought for ${durStr}` : "Thought";
+    const nowServer = Date.now() + this.serverOffsetMs;
+    const liveDur =
+      blk.isLive && blk.liveStartedAtMs
+        ? formatLiveDuration(blk.completedDurationMs + Math.max(0, nowServer - blk.liveStartedAtMs))
+        : "";
+    const btnSig = `${blk.isLive}|${label}|${blk.liveItemId || ""}|${blk.completedDurationMs}|${blk.liveStartedAtMs || 0}`;
     if (btn.dataset.sig !== btnSig) {
       btn.dataset.sig = btnSig;
       btn.innerHTML = `
-        ${shimmerLabel(label, st.isLive)}
-        ${st.isLive && st.itemId ? `<span class="ag-dur" id="ag-live-dur-${escapeHtml(st.itemId)}"></span>` : ""}
+        ${shimmerLabel(label, blk.isLive)}
+        ${
+          blk.isLive && blk.liveItemId
+            ? `<span class="ag-dur" id="ag-live-dur-${escapeHtml(blk.liveItemId)}" data-base-ms="${blk.completedDurationMs}" data-started-ms="${blk.liveStartedAtMs || 0}">${liveDur}</span>`
+            : ""
+        }
         ${icons.chevronRight(14)}`;
+    } else if (blk.isLive && blk.liveItemId) {
+      const durEl = btn.querySelector<HTMLElement>(`#ag-live-dur-${CSS.escape(blk.liveItemId)}`);
+      if (durEl && durEl.textContent !== liveDur) durEl.textContent = liveDur;
     }
 
     const body = thoughtEl.querySelector<HTMLElement>("[data-thought-body]")!;
-    body.classList.toggle("is-live-scroll", st.isLive);
+    body.classList.toggle("is-live-scroll", blk.isLive);
     const slotKey = `${key}:reasoning`;
 
-    if (st.isLive) {
+    if (blk.isLive) {
       activeStreamKeys.add(slotKey);
       this.streamEngine.setTarget(slotKey, combined, (visible) => {
         patchStreamingMarkdown(body, visible, true);
@@ -3671,14 +3790,22 @@ class CodexForgeApp {
     }
     if (sandboxLabel) sandboxLabel.setAttribute("aria-label", `Agent permissions, current: ${perm.label}`);
 
-    // Context Window Circular Progress Ring (native r=6 ring)
-    const used = Number(this.run?.token_usage?.total_tokens || 0);
-    const win = Number(this.run?.token_usage?.context_window || 200000);
-    const ratio = used > 0 && win > 0 ? Math.min(1, used / win) : 0;
-    const ringSig = `${Math.round(ratio * 100)}|${used}`;
+    // Context Window Circular Progress Ring (per-turn context occupancy)
+    const ctxM = this.getContextWindowMetrics();
+    const ringWarn = ctxM.pct >= 80 && ctxM.pct < 95;
+    const ringErr = ctxM.pct >= 95;
+    ctxRing.classList.toggle("is-warning", ringWarn);
+    ctxRing.classList.toggle("is-error", ringErr);
+    const tokUsed = formatTokens(ctxM.isLegacyTotal ? Math.min(ctxM.used, ctxM.win) : ctxM.used) || "0";
+    const tokWin = formatTokens(ctxM.win) || "200k";
+    ctxRing.setAttribute(
+      "title",
+      ctxM.used > 0 ? `Context window: ${ctxM.pct}% used (${tokUsed} / ${tokWin})` : "Context window"
+    );
+    const ringSig = `${ctxM.pct}|${ctxM.used}`;
     if (ctxRing.dataset.sig !== ringSig) {
       ctxRing.dataset.sig = ringSig;
-      ctxRing.innerHTML = icons.progressRing(ratio, 14);
+      ctxRing.innerHTML = icons.progressRing(ctxM.ratio, 15);
     }
 
     sendBtn.disabled = input.value.trim().length === 0;

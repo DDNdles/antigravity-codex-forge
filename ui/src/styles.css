@@ -1402,6 +1402,20 @@ button:focus:not(:focus-visible) {
   flex: 0 1 auto;
 }
 
+.ag-live-status-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  font-size: var(--ag-text-base);
+  line-height: 20px;
+  font-weight: var(--ag-weight-normal);
+  color: var(--ag-muted-fg);
+}
+
 .ag-disc-row:hover {
   background: var(--ag-muted);
 }
@@ -2530,18 +2544,26 @@ html.dark .ag-composer:focus-within .ag-composer-card {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--ag-secondary-fg);
+  color: var(--ag-muted-fg);
   width: 28px;
   height: 28px;
   border-radius: 9999px;
+  transition: background-color var(--ag-duration) var(--ag-ease), color var(--ag-duration) var(--ag-ease);
 }
 .ag-ctx-ring:hover,
 .ag-ctx-ring[aria-expanded="true"] {
   background: var(--ag-secondary);
+  color: var(--ag-fg);
+}
+.ag-ctx-ring.is-warning {
+  color: var(--ag-warning);
+}
+.ag-ctx-ring.is-error {
+  color: var(--ag-error);
 }
 .ag-ctx-ring svg {
-  width: 14px;
-  height: 14px;
+  width: 15px;
+  height: 15px;
 }
 
 /* Circular send / stop buttons */
@@ -2582,12 +2604,23 @@ html.dark .ag-composer:focus-within .ag-composer-card {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--ag-fg);
-  color: var(--ag-bg);
-  transition: opacity 120ms ease;
+  background: var(--ag-secondary);
+  color: #d94b43;
+  transition:
+    background-color var(--ag-duration) var(--ag-ease),
+    transform 120ms var(--ag-ease);
 }
 .ag-stop-btn:hover {
-  opacity: 0.85;
+  background: color-mix(in srgb, var(--ag-fg) 14%, transparent);
+}
+:root[data-theme="dark"] .ag-stop-btn,
+html.dark .ag-stop-btn {
+  background: rgb(255 255 255 / 0.12);
+  color: #f26b63;
+}
+:root[data-theme="dark"] .ag-stop-btn:hover,
+html.dark .ag-stop-btn:hover {
+  background: rgb(255 255 255 / 0.18);
 }
 
 .ag-toast {

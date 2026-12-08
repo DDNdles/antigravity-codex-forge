@@ -34,7 +34,14 @@ export interface TokenUsage {
   cached_input_tokens?: number;
   reasoning_tokens?: number;
   total_tokens?: number;
+  context_used_tokens?: number;
   context_window?: number | null;
+  source?: "last" | "total" | "direct" | string;
+  cumulative_input_tokens?: number;
+  cumulative_output_tokens?: number;
+  cumulative_cached_input_tokens?: number;
+  cumulative_reasoning_tokens?: number;
+  cumulative_total_tokens?: number;
 }
 
 export interface PlanStep {

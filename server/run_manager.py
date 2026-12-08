@@ -2439,17 +2439,8 @@ class RunManager:
 
         if method == "thread/tokenUsage/updated":
             tu = params.get("tokenUsage") or {}
-            total_usage = tu.get("total") or tu.get("last") or tu
-            if isinstance(total_usage, dict):
-                usage_obj = {
-                    "input_tokens": total_usage.get("inputTokens") or total_usage.get("input_tokens") or 0,
-                    "output_tokens": total_usage.get("outputTokens") or total_usage.get("output_tokens") or 0,
-                    "cached_input_tokens": total_usage.get("cachedInputTokens") or total_usage.get("cached_input_tokens") or 0,
-                    "reasoning_tokens": total_usage.get("reasoningOutputTokens") or 0,
-                    "total_tokens": total_usage.get("totalTokens") or total_usage.get("total_tokens") or 0,
-                    "context_window": tu.get("modelContextWindow") or tu.get("contextWindow"),
-                }
-                self.store.update_meta(run_id, lambda m: m.__setitem__("token_usage", usage_obj))
+            if isinstance(tu, dict):
+                self._update_token_usage(run_id, tu)
             return
 
         if method == "turn/plan/updated":
@@ -2809,13 +2800,19 @@ class RunManager:
                 summary_list = list((live_prev.get("payload") or {}).get("summary") or [])
             if not content_list and live_prev:
                 content_list = list((live_prev.get("payload") or {}).get("content") or [])
-            secs = max(0.1, duration_ms / 1000.0)
+            secs = max(1, int(round(duration_ms / 1000.0))) if duration_ms > 0 else 0
+            if secs >= 60:
+                thought_label = f"Thought for {int(round(secs / 60.0))}m"
+            elif secs >= 1:
+                thought_label = f"Thought for {secs}s"
+            else:
+                thought_label = "Thought"
             self.store.append_event(
                 run_id,
                 stage_id,
                 round_num,
                 "reasoning",
-                f"Thought for {secs:.1f}s",
+                thought_label,
                 {"summary": summary_list, "content": content_list, "duration_ms": duration_ms},
                 turn_id=turn_id,
                 item_id=item_id,
@@ -3093,6 +3090,99 @@ class RunManager:
     # ------------------------------------------------------------------
     # Internal Helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_usage_counts(raw: Any) -> dict[str, int]:
+        if not isinstance(raw, dict):
+            return {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cached_input_tokens": 0,
+                "reasoning_tokens": 0,
+                "total_tokens": 0,
+            }
+        inp = int(raw.get("inputTokens") or raw.get("input_tokens") or 0)
+        out = int(raw.get("outputTokens") or raw.get("output_tokens") or 0)
+        cached = int(raw.get("cachedInputTokens") or raw.get("cached_input_tokens") or 0)
+        reasoning = int(
+            raw.get("reasoningOutputTokens")
+            or raw.get("reasoning_output_tokens")
+            or raw.get("reasoning_tokens")
+            or 0
+        )
+        tot = int(raw.get("totalTokens") or raw.get("total_tokens") or 0)
+        if tot <= 0 and (inp > 0 or out > 0):
+            tot = inp + out
+        if inp > 0 and cached > inp:
+            cached = inp
+        return {
+            "input_tokens": max(0, inp),
+            "output_tokens": max(0, out),
+            "cached_input_tokens": max(0, cached),
+            "reasoning_tokens": max(0, reasoning),
+            "total_tokens": max(0, tot),
+        }
+
+    def _update_token_usage(self, run_id: str, tu: dict[str, Any]) -> None:
+        """Record accurate per-turn context window occupancy from `tokenUsage.last`
+        (falling back to `total`/direct only when `last` is absent) while keeping
+        cumulative thread totals in separate `cumulative_*` fields."""
+        last_raw = tu.get("last") if isinstance(tu.get("last"), dict) else tu.get("last_token_usage")
+        total_raw = tu.get("total") if isinstance(tu.get("total"), dict) else tu.get("total_token_usage")
+        ctx_window_raw = (
+            tu.get("modelContextWindow")
+            or tu.get("contextWindow")
+            or tu.get("model_context_window")
+        )
+        ctx_window = int(ctx_window_raw) if isinstance(ctx_window_raw, (int, float)) and ctx_window_raw > 0 else None
+
+        has_last = isinstance(last_raw, dict)
+        has_total = isinstance(total_raw, dict)
+        if has_last:
+            ctx_counts = self._extract_usage_counts(last_raw)
+            source = "last"
+        elif has_total:
+            ctx_counts = self._extract_usage_counts(total_raw)
+            source = "total"
+        else:
+            ctx_counts = self._extract_usage_counts(tu)
+            source = "direct"
+
+        cum_counts = self._extract_usage_counts(total_raw) if has_total else None
+
+        def _apply(m: dict[str, Any]) -> None:
+            prev = m.get("token_usage") if isinstance(m.get("token_usage"), dict) else {}
+            eff_window = ctx_window or prev.get("context_window")
+            # Ignore transient all-zero heartbeats if we already have valid last-turn context counts
+            if (
+                source == "last"
+                and ctx_counts["total_tokens"] <= 0
+                and prev.get("source") == "last"
+                and int(prev.get("total_tokens") or 0) > 0
+            ):
+                usage_obj = dict(prev)
+                if eff_window:
+                    usage_obj["context_window"] = eff_window
+            else:
+                usage_obj = {
+                    "input_tokens": ctx_counts["input_tokens"],
+                    "output_tokens": ctx_counts["output_tokens"],
+                    "cached_input_tokens": ctx_counts["cached_input_tokens"],
+                    "reasoning_tokens": ctx_counts["reasoning_tokens"],
+                    "total_tokens": ctx_counts["total_tokens"],
+                    "context_used_tokens": ctx_counts["total_tokens"],
+                    "context_window": eff_window,
+                    "source": source,
+                }
+            if cum_counts is not None:
+                usage_obj["cumulative_input_tokens"] = cum_counts["input_tokens"]
+                usage_obj["cumulative_output_tokens"] = cum_counts["output_tokens"]
+                usage_obj["cumulative_cached_input_tokens"] = cum_counts["cached_input_tokens"]
+                usage_obj["cumulative_reasoning_tokens"] = cum_counts["reasoning_tokens"]
+                usage_obj["cumulative_total_tokens"] = cum_counts["total_tokens"]
+            m["token_usage"] = usage_obj
+
+        self.store.update_meta(run_id, _apply)
 
     def _lookup_run_for_thread(self, thread_id: Optional[str]) -> Optional[str]:
         if not thread_id:

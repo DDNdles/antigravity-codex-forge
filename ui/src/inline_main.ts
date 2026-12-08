@@ -9,7 +9,7 @@
 import type { RunMeta } from "./types";
 
 const PROTOCOL_VERSION = "2026-01-26";
-const APP_VERSION = "0.1.8";
+const APP_VERSION = "0.1.9";
 
 const MS = (d: string, size = 14, cls = "ag-ico") =>
   `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -33,10 +33,14 @@ const ICO = {
       .join("")}</span>`;
   },
   progressRing: (ratio: number, size = 13) => {
-    const r = 6;
+    const r = 5.75;
     const circ = 2 * Math.PI * r;
     const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
-    return `<svg class="ag-ico" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="transform:rotate(-90deg)"><circle cx="8" cy="8" r="${r}" stroke="currentColor" stroke-width="2" opacity="0.25"/><circle cx="8" cy="8" r="${r}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${(circ * (1 - clamped)).toFixed(2)}"/></svg>`;
+    const arc =
+      clamped > 0
+        ? `<circle cx="8" cy="8" r="${r}" stroke="currentColor" stroke-width="1.8" ${clamped < 0.999 ? 'stroke-linecap="round"' : ""} stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${(circ * (1 - clamped)).toFixed(2)}"/>`
+        : "";
+    return `<svg class="ag-ico" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="transform:rotate(-90deg)"><circle cx="8" cy="8" r="${r}" stroke="currentColor" stroke-width="1.8" opacity="0.22"/>${arc}</svg>`;
   },
 };
 
@@ -50,10 +54,17 @@ function esc(s: string): string {
 }
 
 function fmtDur(ms?: number | null): string {
-  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "";
   const sec = Math.max(1, Math.round(ms / 1000));
   if (sec < 60) return `${sec}s`;
   return `${Math.round(sec / 60)}m`;
+}
+
+function fmtLiveDur(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 1000) return "";
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  return `${Math.floor(sec / 60)}m`;
 }
 
 function summaryLine(text?: string | null, limit = 64): string {
@@ -349,7 +360,8 @@ class CodexInlineJumper {
       }
       const el = document.getElementById("ag-inline-elapsed");
       if (el && this.run?.turn_started_at_ms) {
-        el.textContent = fmtDur(Math.max(0, Date.now() + this.serverOffsetMs - this.run.turn_started_at_ms));
+        const next = fmtLiveDur(Math.max(0, Date.now() + this.serverOffsetMs - this.run.turn_started_at_ms));
+        if (el.textContent !== next) el.textContent = next;
       }
     }, 500);
   }
@@ -486,7 +498,7 @@ class CodexInlineJumper {
     const metaText = metaParts.join(" · ");
     const elapsed =
       running && r.turn_started_at_ms
-        ? fmtDur(Math.max(0, Date.now() + this.serverOffsetMs - r.turn_started_at_ms))
+        ? fmtLiveDur(Math.max(0, Date.now() + this.serverOffsetMs - r.turn_started_at_ms))
         : "";
 
     const headSig = `${r.run_id}|${stageId}|${this.round}|${running}|${isFailed}|${wsMode}|${titleText}|${metaText}`;

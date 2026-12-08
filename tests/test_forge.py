@@ -1085,6 +1085,102 @@ class CodexForgeTests(unittest.TestCase):
         self.assertTrue(stamp_run_conversation_id(self.data_dir, r_unstamped["run_id"], "conv-C"))
         self.assertEqual(self.manager.get_run(r_unstamped["run_id"])["conversation_id"], "conv-C")
 
+    def test_context_window_uses_last_turn_usage_and_integer_thought_labels(self) -> None:
+        """Context window must track per-turn `tokenUsage.last` (not cumulative `total`),
+        preserve cumulative totals separately, and format reasoning summaries in whole seconds."""
+        self.manager.set_archive_query_fn(lambda cid: False)
+        run = self.manager.create_run(title="Context & Thoughts", cwd=str(self.work_dir), conversation_id="conv-ctx")
+        rid = run["run_id"]
+        tid = "thr-ctx-test"
+        self.store.update_meta(rid, lambda m: m.__setitem__("thread_id", tid))
+        self.manager._thread_to_run[tid] = rid
+
+        # Simulate real Codex notification with huge cumulative total (5.8M) vs 183k actual context window
+        self.manager.handle_notification(
+            "thread/tokenUsage/updated",
+            {
+                "threadId": tid,
+                "tokenUsage": {
+                    "total": {
+                        "inputTokens": 5746154,
+                        "cachedInputTokens": 4027967,
+                        "outputTokens": 103799,
+                        "reasoningOutputTokens": 49715,
+                        "totalTokens": 5849953,
+                    },
+                    "last": {
+                        "inputTokens": 182714,
+                        "cachedInputTokens": 159830,
+                        "outputTokens": 413,
+                        "reasoningOutputTokens": 0,
+                        "totalTokens": 183127,
+                    },
+                    "modelContextWindow": 380000,
+                },
+            },
+        )
+        tu = self.manager.get_run(rid)["token_usage"]
+        self.assertEqual(tu["source"], "last")
+        self.assertEqual(tu["total_tokens"], 183127)
+        self.assertEqual(tu["context_used_tokens"], 183127)
+        self.assertEqual(tu["cached_input_tokens"], 159830)
+        self.assertEqual(tu["context_window"], 380000)
+        self.assertEqual(tu["cumulative_total_tokens"], 5849953)
+
+        # Transient zero-last heartbeat must NOT wipe valid per-turn context counts or context_window
+        self.manager.handle_notification(
+            "thread/tokenUsage/updated",
+            {
+                "threadId": tid,
+                "tokenUsage": {
+                    "last": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
+                    "total": {"inputTokens": 5928938, "outputTokens": 104299, "totalTokens": 6033237},
+                },
+            },
+        )
+        tu2 = self.manager.get_run(rid)["token_usage"]
+        self.assertEqual(tu2["total_tokens"], 183127)
+        self.assertEqual(tu2["context_window"], 380000)
+        self.assertEqual(tu2["cumulative_total_tokens"], 6033237)
+
+        # Post-compaction drop in `last` must reflect immediately
+        self.manager.handle_notification(
+            "thread/tokenUsage/updated",
+            {
+                "threadId": tid,
+                "tokenUsage": {
+                    "last": {"inputTokens": 24000, "cachedInputTokens": 12000, "outputTokens": 300, "totalTokens": 24300},
+                    "total": {"inputTokens": 5952938, "outputTokens": 104599, "totalTokens": 6057537},
+                    "modelContextWindow": 380000,
+                },
+            },
+        )
+        tu3 = self.manager.get_run(rid)["token_usage"]
+        self.assertEqual(tu3["total_tokens"], 24300)
+        self.assertEqual(tu3["cached_input_tokens"], 12000)
+
+        # Reasoning completion labels must use whole seconds/minutes, never `0.1s`
+        base_ms = 1796742000000
+        for idx, dur_ms in enumerate([120, 10400, 125000, 0]):
+            item_id = f"rs-{idx}"
+            self.manager.handle_notification(
+                "item/started",
+                {"threadId": tid, "startedAtMs": base_ms, "item": {"type": "reasoning", "id": item_id}},
+            )
+            self.manager.handle_notification(
+                "item/completed",
+                {
+                    "threadId": tid,
+                    "completedAtMs": base_ms + dur_ms,
+                    "item": {"type": "reasoning", "id": item_id, "summary": [f"**Seg {idx}**"]},
+                },
+            )
+        r_events = [e for e in self.store.load_events(rid) if e["kind"] == "reasoning"]
+        summaries = [e["summary"] for e in r_events]
+        self.assertEqual(summaries, ["Thought for 1s", "Thought for 10s", "Thought for 2m", "Thought"])
+        for s in summaries:
+            self.assertNotIn(".", s)
+
 
 if __name__ == "__main__":
     unittest.main()
