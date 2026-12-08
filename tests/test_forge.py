@@ -1181,6 +1181,31 @@ class CodexForgeTests(unittest.TestCase):
         for s in summaries:
             self.assertNotIn(".", s)
 
+        # Transient reconnect (`willRetry: true`) updates ephemeral active_focus without persisting permanent error banners
+        self.manager.handle_notification(
+            "error",
+            {"threadId": tid, "willRetry": True, "error": {"message": "Reconnecting... 1/5"}},
+        )
+        self.assertEqual(self.manager.get_run(rid)["active_focus"], "Reconnecting... 1/5")
+        err_events = [e for e in self.store.load_events(rid) if e["kind"] == "error"]
+        self.assertEqual(err_events, [])
+
+        # Subsequent normal notification replaces ephemeral reconnect focus cleanly
+        self.manager.handle_notification(
+            "item/started",
+            {"threadId": tid, "item": {"type": "reasoning", "id": "rs-after-reconnect"}},
+        )
+        self.assertEqual(self.manager.get_run(rid)["active_focus"], "Thinking…")
+
+        # Terminal non-retryable error (`willRetry: false`) IS persisted
+        self.manager.handle_notification(
+            "error",
+            {"threadId": tid, "willRetry": False, "error": {"message": "Fatal API failure"}},
+        )
+        err_events2 = [e for e in self.store.load_events(rid) if e["kind"] == "error"]
+        self.assertEqual(len(err_events2), 1)
+        self.assertFalse(err_events2[0]["payload"]["will_retry"])
+
 
 if __name__ == "__main__":
     unittest.main()

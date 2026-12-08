@@ -2591,18 +2591,25 @@ class RunManager:
 
         if method == "error":
             err_obj = params.get("error") or {}
-            msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj)
+            msg = str(err_obj.get("message") if isinstance(err_obj, dict) else err_obj).strip()
             details = str(err_obj.get("additionalDetails") or "") if isinstance(err_obj, dict) else ""
             will_retry = bool(params.get("willRetry"))
+            if will_retry:
+                # Transient reconnect/retry: surface as ephemeral live focus only;
+                # never persist as a permanent error banner so it disappears once reconnected.
+                focus_text = msg[:80] if msg else "Reconnecting…"
+                self._set_focus(run_id, focus_text)
+                self.store.notify_stream_change(run_id)
+                return
             self.store.append_event(
                 run_id,
                 stage_id,
                 round_num,
                 "error",
-                f"{'Retrying after error' if will_retry else 'Error'}: {msg[:140]}",
-                {"message": msg, "details": details, "will_retry": will_retry},
+                f"Error: {msg[:140]}",
+                {"message": msg, "details": details, "will_retry": False},
                 turn_id=turn_id,
-                status="warning" if will_retry else "failed",
+                status="failed",
             )
             return
 

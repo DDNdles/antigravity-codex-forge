@@ -28,16 +28,16 @@
   --ag-dpr: 1;
   --ag-hairline: calc(1px / var(--ag-dpr));
 
-  /* Surfaces */
-  --ag-bg: #ffffff;
-  --ag-fg: #000000;
-  --ag-card: #ffffff;
-  --ag-card-border: rgb(10 10 12 / 0.12);
-  --ag-border: rgb(10 10 12 / 0.11);
+  /* Surfaces (bind to SEP-1865 live host theme tokens with exact native fallbacks) */
+  --ag-bg: var(--color-background-primary, #ffffff);
+  --ag-fg: var(--color-text-primary, #000000);
+  --ag-card: var(--color-background-primary, #ffffff);
+  --ag-card-border: var(--color-border-primary, rgb(10 10 12 / 0.12));
+  --ag-border: var(--color-border-primary, rgb(10 10 12 / 0.11));
   --ag-muted: rgb(10 10 12 / 0.06);
-  --ag-muted-fg: #52525b;
+  --ag-muted-fg: var(--color-text-tertiary, #52525b);
   --ag-secondary: rgb(10 10 12 / 0.095);
-  --ag-secondary-fg: #27272a;
+  --ag-secondary-fg: var(--color-text-secondary, #27272a);
   --ag-sidebar: #f3f3f3;
   --ag-sidebar-muted: rgb(10 10 12 / 0.07);
   --ag-sidebar-secondary: rgb(10 10 12 / 0.115);
@@ -170,15 +170,15 @@
 html.dark {
   color-scheme: dark;
 
-  --ag-bg: #191919;
-  --ag-fg: #e8e8e8;
-  --ag-card: #191919;
-  --ag-card-border: rgb(255 255 255 / 0.11);
-  --ag-border: rgb(255 255 255 / 0.1);
+  --ag-bg: var(--color-background-primary, #191919);
+  --ag-fg: var(--color-text-primary, #e8e8e8);
+  --ag-card: var(--color-background-primary, #191919);
+  --ag-card-border: var(--color-border-primary, rgb(255 255 255 / 0.11));
+  --ag-border: var(--color-border-primary, rgb(255 255 255 / 0.1));
   --ag-muted: rgb(255 255 255 / 0.07);
-  --ag-muted-fg: #9d9d9d;
+  --ag-muted-fg: var(--color-text-tertiary, #9d9d9d);
   --ag-secondary: rgb(255 255 255 / 0.11);
-  --ag-secondary-fg: #d4d4d4;
+  --ag-secondary-fg: var(--color-text-secondary, #d4d4d4);
   --ag-sidebar: #151515;
   --ag-sidebar-muted: rgb(255 255 255 / 0.06);
   --ag-sidebar-secondary: rgb(255 255 255 / 0.1);
@@ -595,22 +595,26 @@ button:focus:not(:focus-visible) {
 }
 
 /* Native accordion: instant height, content fades/slides in over 150ms ease-out */
-.ag-accordion-body {
+.ag-accordion-body,
+.ag-steps-collapse {
   display: none;
 }
 
-.ag-accordion-body > .ag-accordion-inner {
+.ag-accordion-body > .ag-accordion-inner,
+.ag-steps-collapse > .ag-accordion-inner {
   min-height: 0;
 }
 
 .is-open > .ag-accordion-body,
-.ag-accordion-body.is-open {
+.ag-accordion-body.is-open,
+.ag-steps-collapse.is-open {
   display: block;
 }
 
 /* Native collapsible content: fade + translateY(-6px) → 0 over 150ms ease-out */
 .is-open > .ag-accordion-body > .ag-accordion-inner,
-.ag-accordion-body.is-open > .ag-accordion-inner {
+.ag-accordion-body.is-open > .ag-accordion-inner,
+.ag-steps-collapse.is-open > .ag-accordion-inner {
   animation: agAccordionIn 150ms var(--ag-ease-out);
 }
 
@@ -1390,7 +1394,7 @@ button:focus:not(:focus-visible) {
   font-size: var(--ag-text-base);
   line-height: 20px;
   font-weight: var(--ag-weight-normal);
-  color: var(--ag-fg);
+  color: var(--ag-muted-fg);
   text-align: left;
   transition:
     opacity var(--ag-duration) var(--ag-ease),
@@ -1431,16 +1435,16 @@ button:focus:not(:focus-visible) {
   min-width: 0;
 }
 
-/* "[○ 4/4 steps]" pill beside "Worked for 2m" */
+/* "[○ 2/5 steps]" pill beside "Worked for 2m" — exact native step-plan-chip */
 .ag-steps-pill {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 6px;
   height: 32px;
   min-height: 32px;
   padding: 0 6px 0 4px;
   margin-left: -6px;
-  border-radius: var(--ag-radius-md);
+  border-radius: var(--ag-radius-lg);
   background: transparent;
   color: var(--ag-muted-fg);
   font-size: var(--ag-text-base);
@@ -1449,15 +1453,17 @@ button:focus:not(:focus-visible) {
   flex-shrink: 0;
   transition:
     opacity var(--ag-duration) var(--ag-ease),
-    background-color var(--ag-duration) var(--ag-ease);
+    background-color var(--ag-duration) var(--ag-ease),
+    color var(--ag-duration) var(--ag-ease);
 }
 .ag-steps-pill:hover {
   background: var(--ag-secondary);
   color: var(--ag-secondary-fg);
 }
 .ag-steps-pill svg {
-  width: 14px;
-  height: 14px;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
 }
 
 /* Steps checklist card */
@@ -1561,7 +1567,7 @@ button:focus:not(:focus-visible) {
   line-height: 20px;
   text-align: left;
   width: 100%;
-  color: var(--ag-fg);
+  color: var(--ag-muted-fg);
   transition:
     background-color var(--ag-duration) var(--ag-ease),
     color var(--ag-duration) var(--ag-ease);
@@ -1581,11 +1587,20 @@ button:focus:not(:focus-visible) {
 }
 
 .ag-tool-target {
-  color: var(--ag-secondary-fg);
+  color: var(--ag-muted-fg);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+}
+
+.ag-diff-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 
 .ag-tool-meta-right {
@@ -1615,14 +1630,18 @@ button:focus:not(:focus-visible) {
 }
 
 .ag-diff-stat-add {
-  font-family: var(--ag-font-mono);
-  font-size: var(--ag-text-sm);
+  font-family: var(--ag-font-sans);
+  font-size: var(--ag-text-compact);
+  font-weight: var(--ag-weight-normal);
+  font-variant-numeric: tabular-nums;
   color: var(--ag-green-500);
 }
 
 .ag-diff-stat-del {
-  font-family: var(--ag-font-mono);
-  font-size: var(--ag-text-sm);
+  font-family: var(--ag-font-sans);
+  font-size: var(--ag-text-compact);
+  font-weight: var(--ag-weight-normal);
+  font-variant-numeric: tabular-nums;
   color: var(--ag-red-500);
 }
 
@@ -2285,6 +2304,13 @@ button:focus:not(:focus-visible) {
   background: color-mix(in oklab, var(--ag-error) 10%, transparent);
   border: var(--ag-hairline) solid color-mix(in oklab, var(--ag-error) 20%, transparent);
   color: var(--ag-error);
+}
+.ag-banner.muted {
+  padding: 4px 8px;
+  background: transparent;
+  border: none;
+  color: var(--ag-muted-fg);
+  font-size: var(--ag-text-compact);
 }
 .ag-banner.approve {
   background: color-mix(in oklab, var(--ag-success) 10%, transparent);

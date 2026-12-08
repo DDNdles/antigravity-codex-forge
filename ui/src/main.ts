@@ -489,11 +489,21 @@ function buildNativeTurns(
 
     // Separate out terminal reviews/receipts/banners from chronological work+message stream
     const core: UnifiedStep[] = [];
-    for (const s of rt.body) {
+    for (let idx = 0; idx < rt.body.length; idx++) {
+      const s = rt.body[idx];
       if (s.kind === "review" || s.kind === "user_approve") continue;
       else if (s.kind === "receipt") receipt = s;
-      else if (s.kind === "error" || s.kind === "interrupt") banners.push(s);
-      else core.push(s);
+      else if (s.kind === "error") {
+        const isTransientRetry =
+          Boolean(s.payload?.will_retry) ||
+          s.status === "warning" ||
+          /^(?:reconnecting|retrying)\b/i.test(String(s.payload?.message || s.summary || "").trim());
+        // Never keep transient reconnect/retry notices as permanent error banners
+        if (isTransientRetry) continue;
+        banners.push(s);
+      } else if (s.kind === "interrupt") {
+        banners.push(s);
+      } else core.push(s);
     }
 
     // Identify trailing final assistant message(s) (those after the last non-message work item)
@@ -695,7 +705,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.9" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.10" }, {});
     this.setupSdkHandlers();
   }
 
@@ -1127,7 +1137,7 @@ class CodexForgeApp {
             ${icons.subagent(13)}
             <span>${escapeHtml(r.title)}</span>
           </span>
-          <span class="ag-steps-pill">${icons.progressRing(r.stages.length ? done / r.stages.length : 0, 13)}<span>${done}/${r.stages.length} steps</span></span>
+          <span class="ag-steps-pill">${icons.stepRing(r.stages.length ? done / r.stages.length : 0, 12)}<span>${done}/${r.stages.length} steps</span></span>
         </div>
         <div class="ag-steps-card">${rows}</div>`;
       return;
@@ -3125,7 +3135,7 @@ class CodexForgeApp {
         workSlot.innerHTML = `
           <div class="ag-work-block ${isOpen ? "is-open" : ""}" data-acc-container="1">
             <div class="ag-disc-head-line" data-work-head="1"></div>
-            <div class="ag-accordion-body ${this.stepsCardOpenMap.get(safeStepsId) ? "is-open" : ""}" id="ag-steps-card-${safeStepsId}">
+            <div class="ag-steps-collapse ${this.stepsCardOpenMap.get(safeStepsId) ? "is-open" : ""}" id="ag-steps-card-${safeStepsId}">
               <div class="ag-accordion-inner" data-steps-card-host="1"></div>
             </div>
             <div class="ag-accordion-body">
@@ -3151,7 +3161,7 @@ class CodexForgeApp {
       const stepsPillHtml =
         checklistItems.length > 0
           ? `<button type="button" class="ag-steps-pill" data-toggle-steps-card="${safeStepsId}">
-               ${icons.progressRing(doneCount / checklistItems.length, 13)}
+               ${icons.stepRing(doneCount / checklistItems.length, 12)}
                <span>${doneCount}/${checklistItems.length} steps</span>
              </button>`
           : "";
@@ -3540,6 +3550,12 @@ class CodexForgeApp {
       const fileRows = changes
         .map((ch, idx) => {
           const fp = String(ch.path || "");
+          const addN = Number(ch.added || 0);
+          const remN = Number(ch.removed || 0);
+          const rowStats =
+            addN > 0 || remN > 0
+              ? `<span class="ag-diff-stats">${addN > 0 ? `<span class="ag-diff-stat-add">+${addN}</span>` : ""}${remN > 0 ? `<span class="ag-diff-stat-del">-${remN}</span>` : ""}</span>`
+              : "";
           const diffDomId = `ag-diff-${(st.eventId || st.itemId || "fc").replace(/[^a-zA-Z0-9_-]/g, "")}-${idx}`;
           return `
             <div>
@@ -3551,8 +3567,7 @@ class CodexForgeApp {
                         data-diff-target="${diffDomId}">
                   ${fileTypeIcon(fp)}
                   <span class="ag-file-path" title="${escapeHtml(fp)}">${escapeHtml(fp)}</span>
-                  <span class="ag-diff-stat-add">+${Number(ch.added || 0)}</span>
-                  <span class="ag-diff-stat-del">-${Number(ch.removed || 0)}</span>
+                  ${rowStats}
                 </button>
                 <button type="button" class="ag-mini-btn" data-open-file="${escapeHtml(fp)}" title="Open in Antigravity side pane">
                   ${icons.external(11)}<span>Open</span>
@@ -3563,6 +3578,11 @@ class CodexForgeApp {
         })
         .join("");
 
+      const inlineStats =
+        totalAdd > 0 || totalDel > 0
+          ? `<span class="ag-diff-stats">${totalAdd > 0 ? `<span class="ag-diff-stat-add">+${totalAdd}</span>` : ""}${totalDel > 0 ? `<span class="ag-diff-stat-del">-${totalDel}</span>` : ""}</span>`
+          : "";
+
       el.innerHTML = `
         <div class="ag-tool-step ${isOpen ? "is-open" : ""}" data-acc-container="1">
           <button type="button" class="ag-tool-row" data-toggle-acc="${escapeHtml(key)}">
@@ -3570,10 +3590,8 @@ class CodexForgeApp {
             ${shimmerLabel(verb, st.isLive, "ag-tool-verb")}
             ${firstPath ? fileTypeIcon(firstPath) : ""}
             ${target ? `<span class="ag-tool-target">${escapeHtml(target)}</span>` : ""}
+            ${inlineStats}
             ${icons.chevronRight(14)}
-            <span class="ag-tool-meta-right">
-              ${totalAdd || totalDel ? `<span class="ag-diff-stat-add">+${totalAdd}</span><span class="ag-diff-stat-del">-${totalDel}</span>` : ""}
-            </span>
           </button>
           <div class="ag-accordion-body">
             <div class="ag-accordion-inner">
@@ -3726,7 +3744,10 @@ class CodexForgeApp {
   }
 
   private renderBannerHtml(st: UnifiedStep): string {
-    const msg = String(st.payload?.message || st.summary);
+    const msg = String(st.payload?.message || st.summary || "").trim();
+    if (st.kind === "interrupt") {
+      return `<div class="ag-banner muted"><span>${escapeHtml(msg || "Stopped")}</span></div>`;
+    }
     return `
       <div class="ag-banner error">
         ${icons.alert(16)}

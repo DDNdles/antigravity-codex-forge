@@ -73,6 +73,22 @@ export const icons = {
       <path d="M8 1.5C8.35 5.1 10.9 7.65 14.5 8C10.9 8.35 8.35 10.9 8 14.5C7.65 10.9 5.1 8.35 1.5 8C5.1 7.65 7.65 5.1 8 1.5Z" fill="url(#agSparkG)"/>
     </svg>`,
 
+  /** Exact native step-plan-chip ring: 12×12, viewBox 0 0 14 14, r=4.5, stroke-width=2 */
+  stepRing: (ratio: number, size = 12) => {
+    const r = 4.5;
+    const circ = 2 * Math.PI * r;
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
+    const dash = (clamped * circ).toFixed(3);
+    const arc =
+      clamped > 0
+        ? `<circle cx="7" cy="7" r="${r}" fill="none" stroke="currentColor" stroke-width="2" ${clamped < 0.999 ? 'stroke-linecap="round"' : ""} stroke-dasharray="${dash} ${circ.toFixed(3)}" transform="rotate(-90 7 7)"/>`
+        : "";
+    return `<svg class="ag-ico ag-step-ring" width="${size}" height="${size}" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+      <circle cx="7" cy="7" r="${r}" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="2"/>
+      ${arc}
+    </svg>`;
+  },
+
   /** Native circular progress ring (r=5.75, stroke 1.8, rotated -90deg; no stray dot at 0%) */
   progressRing: (ratio: number, size = 14) => {
     const r = 5.75;
