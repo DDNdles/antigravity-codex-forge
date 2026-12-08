@@ -185,7 +185,7 @@ html.dark {
   --ag-shell: #101010;
   --ag-hover: rgb(255 255 255 / 0.07);
   --ag-active: rgb(255 255 255 / 0.11);
-  --ag-placeholder: #6e6e6e;
+  --ag-placeholder: #8a8a93;
 
   --ag-primary: #7fb0e8;
   --ag-primary-fg: #101010;
@@ -200,7 +200,7 @@ html.dark {
   --ag-glass: #191919;
   --ag-glass-border: rgb(255 255 255 / 0.12);
   --ag-glass-highlight: transparent;
-  --ag-glass-shadow: 0 20px 44px -12px rgb(0 0 0 / 0.375), 0 3px 10px -2px rgb(0 0 0 / 0.275);
+  --ag-glass-shadow: 0 16px 40px -12px rgb(0 0 0 / 0.6), 0 2px 8px -2px rgb(0 0 0 / 0.4);
   --ag-composer-frame: #0d0d11;
   --ag-composer-card-bg: #15151a;
   --ag-composer-ring: rgb(255 255 255 / 0.065);
@@ -349,7 +349,7 @@ pre,
 }
 
 ::selection {
-  background: rgb(37 96 163 / 0.34);
+  background: color-mix(in srgb, var(--ag-primary) 26%, transparent);
 }
 
 :focus-visible {
@@ -518,7 +518,7 @@ button:focus:not(:focus-visible) {
 }
 
 .ag-ico-mono-check {
-  color: var(--ag-muted-fg);
+  color: var(--ag-secondary-fg);
 }
 
 /* Native shimmer-text: mask window over 400% width, 1.9s linear infinite */
@@ -533,7 +533,7 @@ button:focus:not(:focus-visible) {
   display: inline-block;
   max-width: 100%;
   overflow: clip;
-  color: color-mix(in srgb, var(--ag-fg), var(--ag-secondary-fg));
+  color: var(--ag-muted-fg);
 }
 
 .ag-shimmer-mask {
@@ -1271,10 +1271,16 @@ button:focus:not(:focus-visible) {
 .ag-trajectory {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 2px;
   max-width: var(--ag-max-conversation-width);
   margin: 0 auto;
   width: 100%;
+}
+
+.ag-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .ag-entry {
@@ -1296,10 +1302,10 @@ button:focus:not(:focus-visible) {
 
 .ag-user-bubble {
   max-width: 80%;
-  /* Native agy-user-bubble-frame: 1px ring drawn by a 21px outer shell */
+  /* Native agy-user-bubble-frame: transparent outer shell; border painted once by inner glass ring */
   padding: 1px;
   border-radius: 21px;
-  background: var(--ag-card-border);
+  background: transparent;
 }
 .ag-user-bubble > .ag-user-inner {
   background: var(--ag-glass);
@@ -1446,7 +1452,7 @@ button:focus:not(:focus-visible) {
   margin-left: -6px;
   border-radius: var(--ag-radius-lg);
   background: transparent;
-  color: var(--ag-muted-fg);
+  color: var(--ag-secondary-fg);
   font-size: var(--ag-text-base);
   font-weight: var(--ag-weight-normal);
   font-variant-numeric: tabular-nums;
@@ -1457,8 +1463,8 @@ button:focus:not(:focus-visible) {
     color var(--ag-duration) var(--ag-ease);
 }
 .ag-steps-pill:hover {
-  background: var(--ag-secondary);
-  color: var(--ag-secondary-fg);
+  background: var(--ag-muted);
+  color: var(--ag-fg);
 }
 .ag-steps-pill svg {
   width: 12px;
@@ -1466,23 +1472,24 @@ button:focus:not(:focus-visible) {
   flex-shrink: 0;
 }
 
-/* Steps checklist card */
+/* Steps checklist card (native step-plan: my-1.5 rounded-xl border px-3 py-2, ol gap-2, li gap-3) */
 .ag-steps-card {
-  margin: 4px 0 8px;
-  padding: 12px 16px;
+  margin: 6px 0;
+  padding: 8px 12px;
   border: var(--ag-hairline) solid var(--ag-border);
   border-radius: var(--ag-radius-xl);
   background: var(--ag-bg);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .ag-step-check-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   font-size: var(--ag-text-base);
+  line-height: 20px;
   color: var(--ag-muted-fg);
 }
 
@@ -1494,6 +1501,7 @@ button:focus:not(:focus-visible) {
 .ag-step-dot-pending {
   width: 14px;
   height: 14px;
+  margin: 1px;
   border-radius: 50%;
   border: var(--ag-hairline) solid var(--ag-border);
   flex-shrink: 0;
@@ -1597,7 +1605,7 @@ button:focus:not(:focus-visible) {
 .ag-diff-stats {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   margin-left: 2px;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
@@ -1631,7 +1639,8 @@ button:focus:not(:focus-visible) {
 
 .ag-diff-stat-add {
   font-family: var(--ag-font-sans);
-  font-size: var(--ag-text-compact);
+  font-size: var(--ag-text-base);
+  line-height: 20px;
   font-weight: var(--ag-weight-normal);
   font-variant-numeric: tabular-nums;
   color: var(--ag-green-500);
@@ -1639,7 +1648,8 @@ button:focus:not(:focus-visible) {
 
 .ag-diff-stat-del {
   font-family: var(--ag-font-sans);
-  font-size: var(--ag-text-compact);
+  font-size: var(--ag-text-base);
+  line-height: 20px;
   font-weight: var(--ag-weight-normal);
   font-variant-numeric: tabular-nums;
   color: var(--ag-red-500);
@@ -2134,7 +2144,7 @@ button:focus:not(:focus-visible) {
   padding: 8px 12px;
   text-align: start;
   border-style: solid;
-  border-color: rgba(128, 128, 128, 0.2);
+  border-color: var(--ag-border);
   border-top-width: var(--ag-hairline);
   border-inline-start-width: var(--ag-hairline);
   border-bottom-width: 0;
@@ -2156,32 +2166,28 @@ button:focus:not(:focus-visible) {
   border-bottom-width: 0;
 }
 
-/* Persistent quiet message footer */
+/* Persistent quiet message footer (native cascade-system-message-toolbar: always visible, pt-3, 24px pill icon buttons) */
 .ag-msg-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
-  margin-top: 2px;
-  padding: 0 4px;
-  color: var(--ag-muted-fg);
-  opacity: 0;
-  transition: opacity var(--ag-duration) var(--ag-ease);
-}
-.ag-assistant-turn:hover .ag-msg-actions {
+  gap: 4px;
+  padding: 12px 0 0;
+  margin-left: -4px;
+  color: var(--ag-secondary-fg);
   opacity: 1;
 }
 
 .ag-msg-action-btn {
   width: 24px;
   height: 24px;
-  padding: 4px;
-  border-radius: 0;
+  padding: 0;
+  border-radius: var(--ag-radius-pill);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--ag-muted-fg);
+  color: var(--ag-secondary-fg);
   transition:
-    opacity var(--ag-duration) var(--ag-ease),
+    background-color var(--ag-duration) var(--ag-ease),
     color var(--ag-duration) var(--ag-ease);
 }
 
@@ -2191,14 +2197,16 @@ button:focus:not(:focus-visible) {
 }
 
 .ag-msg-action-btn:hover {
-  background: none;
-  color: var(--ag-secondary-fg);
+  background: var(--ag-secondary);
+  color: var(--ag-fg);
 }
 
 .ag-msg-time {
   font-size: var(--ag-text-sm);
+  line-height: 16px;
   color: var(--ag-muted-fg);
-  margin-right: 4px;
+  padding: 0 4px;
+  user-select: none;
 }
 
 /* Quiet Receipt & Understated Review Card */
@@ -2335,12 +2343,11 @@ button:focus:not(:focus-visible) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: var(--ag-bg);
+  background: var(--ag-card);
   border: var(--ag-hairline) solid var(--ag-glass-border);
   box-shadow:
     inset 0 1px 0 var(--ag-glass-highlight),
-    0 14px 34px -10px rgb(10 10 12 / 0.06),
-    0 2px 6px -1px rgb(10 10 12 / 0.024);
+    var(--ag-glass-shadow);
   color: var(--ag-secondary-fg);
   transition:
     opacity 300ms cubic-bezier(0.16, 1, 0.3, 1),
@@ -2483,7 +2490,7 @@ html.dark .ag-composer:focus-within .ag-composer-card {
 
 .ag-composer-input::placeholder {
   color: var(--ag-placeholder);
-  opacity: 0.6;
+  opacity: 1;
 }
 
 .ag-composer-foot {
@@ -2588,8 +2595,8 @@ html.dark .ag-composer:focus-within .ag-composer-card {
   color: var(--ag-error);
 }
 .ag-ctx-ring svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
 }
 
 /* Circular send / stop buttons */
@@ -2621,6 +2628,14 @@ html.dark .ag-composer:focus-within .ag-composer-card {
   box-shadow: none;
   opacity: 1;
   cursor: not-allowed;
+}
+:root[data-theme="dark"] .ag-send-btn:not(:disabled),
+html.dark .ag-send-btn:not(:disabled) {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.28),
+    inset 0 -1.5px 0 rgb(0 0 0 / 0.11),
+    0 1px 2px rgb(0 0 0 / 0.176),
+    0 4px 12px -4px rgb(0 0 0 / 0.224);
 }
 
 .ag-stop-btn {

@@ -9,7 +9,7 @@
 import type { RunMeta } from "./types";
 
 const PROTOCOL_VERSION = "2026-01-26";
-const APP_VERSION = "0.1.11";
+const APP_VERSION = "0.1.12";
 
 const MS = (d: string, size = 14, cls = "ag-ico") =>
   `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -418,9 +418,9 @@ class CodexInlineJumper {
           .map((st) => {
             const isDone = st.status === "passed" || st.status === "user_approved" || st.status === "completed";
             const ico = isDone
-              ? ICO.checkCircleMono(14)
+              ? ICO.checkCircleMono(16)
               : st.status === "running"
-                ? ICO.loadingDots(15)
+                ? ICO.loadingDots(16)
                 : `<span class="ag-step-dot-pending"></span>`;
             return `<div class="ag-step-check-row ${st.status === "running" ? "is-active" : ""}">${ico}<span>${esc(st.title)}</span></div>`;
           })

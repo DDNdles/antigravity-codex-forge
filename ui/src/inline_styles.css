@@ -45,8 +45,10 @@ html, body {
   color: var(--ag-fg);
   font-family: var(--ag-font-sans);
   font-size: 14px;
-  font-weight: 400;
+  font-weight: 350;
   line-height: 20px;
+  font-variation-settings: "ROND" 0, "slnt" 0, "wdth" 92;
+  font-feature-settings: "rclt" 1;
   overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
 }
@@ -60,11 +62,11 @@ button {
 }
 .ag-ico { flex-shrink: 0; display: inline-block; vertical-align: middle; }
 .ag-ico-err { color: var(--ag-error); }
-.ag-ico-mono-check { color: var(--ag-muted-fg); }
+.ag-ico-mono-check { color: var(--ag-secondary-fg); }
 
 @keyframes agPulseDot {
-  0%, 100% { opacity: 0.22; transform: scale(0.84); }
-  40% { opacity: 1; transform: scale(1); }
+  0%, 100% { opacity: 0.2; }
+  30% { opacity: 1; }
 }
 @keyframes agShimmerMask {
   0% { background-position: 100% 0; }
@@ -193,7 +195,7 @@ button {
   gap: 6px;
   font-size: 14px;
   font-variant-numeric: tabular-nums;
-  color: var(--ag-muted-fg);
+  color: var(--ag-secondary-fg);
 }
 .ag-steps-pill svg {
   width: 12px;
@@ -201,8 +203,8 @@ button {
   flex-shrink: 0;
 }
 .ag-steps-card {
-  margin: 4px 0 6px;
-  padding: 10px 14px;
+  margin: 6px 0;
+  padding: 8px 12px;
   border: var(--ag-hairline) solid var(--ag-border);
   border-radius: var(--ag-radius-xl);
   background: var(--ag-bg);
@@ -213,14 +215,16 @@ button {
 .ag-step-check-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 13px;
+  gap: 12px;
+  font-size: 14px;
+  line-height: 20px;
   color: var(--ag-muted-fg);
 }
-.ag-step-check-row.is-active { color: var(--ag-fg); font-weight: 500; }
+.ag-step-check-row.is-active { color: var(--ag-fg); font-weight: 450; }
 .ag-step-dot-pending {
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
+  margin: 1px;
   border-radius: 50%;
   border: var(--ag-hairline) solid var(--ag-border);
   flex-shrink: 0;

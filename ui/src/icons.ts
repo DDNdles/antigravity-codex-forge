@@ -89,18 +89,18 @@ export const icons = {
     </svg>`;
   },
 
-  /** Native circular progress ring (r=5.75, stroke 1.8, rotated -90deg; no stray dot at 0%) */
+  /** Exact native context-usage-indicator ring: 14×14, viewBox 0 0 16 16, r=6, stroke-width=2, track opacity=0.25 */
   progressRing: (ratio: number, size = 14) => {
-    const r = 5.75;
+    const r = 6;
     const circ = 2 * Math.PI * r;
     const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
     const offset = (circ * (1 - clamped)).toFixed(2);
     const arc =
       clamped > 0
-        ? `<circle cx="8" cy="8" r="${r}" stroke="currentColor" stroke-width="1.8" ${clamped < 0.999 ? 'stroke-linecap="round"' : ""} stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset}"/>`
+        ? `<circle cx="8" cy="8" r="${r}" stroke="currentColor" stroke-width="2" ${clamped < 0.999 ? 'stroke-linecap="round"' : ""} stroke-dasharray="${circ.toFixed(2)}" stroke-dashoffset="${offset}"/>`
         : "";
     return `<svg class="ag-ico ag-ring" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" aria-hidden="true" style="transform: rotate(-90deg)">
-      <circle cx="8" cy="8" r="${r}" stroke="currentColor" stroke-width="1.8" opacity="0.22"/>
+      <circle cx="8" cy="8" r="${r}" stroke="currentColor" stroke-width="2" opacity="0.25"/>
       ${arc}
     </svg>`;
   },

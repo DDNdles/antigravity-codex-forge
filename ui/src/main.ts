@@ -705,7 +705,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.11" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.12" }, {});
     this.setupSdkHandlers();
   }
 
@@ -1124,7 +1124,7 @@ class CodexForgeApp {
         .map((st) => {
           const isDone = st.status === "passed" || st.status === "user_approved" || st.status === "completed";
           const ico = isDone
-            ? icons.checkCircleMono(14)
+            ? icons.checkCircleMono(16)
             : st.status === "running"
               ? icons.loadingDots(16)
               : `<span class="ag-step-dot-pending"></span>`;
@@ -3194,7 +3194,7 @@ class CodexForgeApp {
               ${checklistItems
                 .map((c) => {
                   const ico = c.done
-                    ? icons.checkCircleMono(14)
+                    ? icons.checkCircleMono(16)
                     : c.active
                       ? icons.loadingDots(16)
                       : `<span class="ag-step-dot-pending"></span>`;
@@ -3826,7 +3826,7 @@ class CodexForgeApp {
     const ringSig = `${ctxM.pct}|${ctxM.used}`;
     if (ctxRing.dataset.sig !== ringSig) {
       ctxRing.dataset.sig = ringSig;
-      ctxRing.innerHTML = icons.progressRing(ctxM.ratio, 15);
+      ctxRing.innerHTML = icons.progressRing(ctxM.ratio, 14);
     }
 
     sendBtn.disabled = input.value.trim().length === 0;
