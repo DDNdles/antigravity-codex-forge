@@ -15,9 +15,17 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
+
+if __package__ in (None, ""):
+    _parent = str(Path(__file__).resolve().parent.parent)
+    if _parent not in sys.path:
+        sys.path.insert(0, _parent)
+
+from server.conversation_sync import stamp_run_conversation_id, sync_runs_archive_on_disk
 
 
 def format_receipt_markdown(
@@ -304,6 +312,19 @@ def main() -> None:
     parser.add_argument("--server-pid", type=int, default=0, help="Optional MCP server PID for crash detection.")
     parser.add_argument("--poll-ms", type=int, default=250, help="Polling interval in milliseconds.")
     args = parser.parse_args()
+
+    # Stamp the real Antigravity conversation ID from shell env if missing, and
+    # sync archived status of other bound conversations in the background.
+    env_cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+    if env_cid:
+        stamp_run_conversation_id(args.data_dir, args.run_id, env_cid)
+    if os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"):
+        threading.Thread(
+            target=sync_runs_archive_on_disk,
+            args=(args.data_dir,),
+            name="codex-archive-sync",
+            daemon=True,
+        ).start()
 
     out = wait_for_run_round(
         data_dir=args.data_dir,

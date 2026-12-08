@@ -34,6 +34,19 @@ from .trace_store import (
     strip_ansi,
 )
 from .wait_run import build_wait_command
+from .conversation_sync import (
+    is_real_conversation_id,
+    query_conversation_archived,
+    sync_runs_archive_on_disk,
+)
+from .workspace_manager import (
+    apply_workspace,
+    cleanup_workspace,
+    diff_workspace,
+    inspect_workspace,
+    normalize_workspace_mode,
+    prepare_workspace,
+)
 
 
 def _basename(path_str: str) -> str:
@@ -656,6 +669,10 @@ class RunManager:
         self._usage_cache_ts: float = 0.0
         self._warmup_started: bool = False
         self._meta_refresh_inflight: bool = False
+        self._focused_by_conv: dict[str, tuple[str, int]] = {}
+        self._panel_seen_by_conv: dict[str, int] = {}
+        self._archive_sync_ts: float = 0.0
+        self._archive_query_fn: Optional[Any] = None
         self._user_prefs: dict[str, Optional[str]] = {
             "model": None,
             "reasoning_effort": None,
@@ -676,6 +693,10 @@ class RunManager:
 
     @staticmethod
     def _render_trigger_rule_markdown(mode: str) -> str:
+        scope_line = (
+            "- Always pass your current `Conversation ID` (from `<user_information>`) as `conversation_id` when calling "
+            "`forge_invoke`, `forge_create_run`, or `forge_open_panel` so each Codex session is strictly bound to and archived with its parent conversation.\n"
+        )
         if mode == "manual":
             return (
                 "# Codex Forge Subagent Trigger Policy\n\n"
@@ -683,12 +704,14 @@ class RunManager:
                 "- **DO NOT** proactively invoke `codex-forge` (`forge_invoke`, `forge_create_run`, `forge_run_stage`) on your own.\n"
                 "- Only invoke the Codex subagent when the user explicitly commands or asks to use Codex in this conversation, "
                 "and pass `user_requested: true` on the tool call.\n"
+                + scope_line
             )
         return (
             "# Codex Forge Subagent Trigger Policy\n\n"
             "- **Current mode**: `auto` (模型可自行触发 / Model can auto-trigger).\n"
             "- You may proactively delegate suitable coding, debugging, refactoring, or verification tasks to the local Codex "
             "subagent (`codex-forge` skill / `codex-forge_forge` MCP tools) whenever helpful, as well as when requested by the user.\n"
+            + scope_line
         )
 
     def _sync_plugin_trigger_rule(self, mode: str) -> None:
@@ -1038,6 +1061,116 @@ class RunManager:
     # Run Creation & Inspection
     # ------------------------------------------------------------------
 
+    def set_archive_query_fn(self, fn: Optional[Any]) -> None:
+        self._archive_query_fn = fn
+
+    def sync_archive_states(
+        self,
+        *,
+        conversation_id: Optional[str] = None,
+        force: bool = False,
+    ) -> dict[str, bool]:
+        """Synchronize `archived` status for runs whose parent Antigravity conversation was archived/deleted."""
+        now_t = time.monotonic()
+        with self._lock:
+            if not force and (now_t - self._archive_sync_ts) < 8.0:
+                return {}
+            self._archive_sync_ts = now_t
+            qfn = self._archive_query_fn
+
+        cids: Optional[set[str]] = None
+        if conversation_id and is_real_conversation_id(conversation_id):
+            cids = {conversation_id.strip()}
+        changed = sync_runs_archive_on_disk(
+            self.store.data_dir,
+            conversation_ids=cids,
+            query_fn=qfn or query_conversation_archived,
+        )
+        for rid, became_archived in changed.items():
+            if became_archived:
+                with self._lock:
+                    active = self._active_turns.get(rid)
+                if active is not None and not active.done:
+                    try:
+                        self.steer(rid, action="interrupt", message="Parent conversation archived", source="system")
+                    except Exception:
+                        pass
+            self.store.notify_focus_change()
+        return changed
+
+    def _assert_run_accessible(
+        self,
+        run_id: str,
+        conversation_id: str = "",
+        *,
+        allow_archived: bool = False,
+    ) -> dict[str, Any]:
+        meta = self.store.load_meta(run_id)
+        if meta is None:
+            raise KeyError(f"Unknown run_id: {run_id}")
+        owner = str(meta.get("conversation_id") or "").strip()
+        if is_real_conversation_id(owner):
+            self.sync_archive_states(conversation_id=owner, force=False)
+            meta = self.store.load_meta(run_id) or meta
+        caller = (conversation_id or "").strip()
+        if owner and caller and owner != caller:
+            raise PermissionError(
+                f"Access denied: Codex session `{run_id}` belongs to another conversation and cannot be opened here."
+            )
+        if caller.startswith("panel-") and owner != caller:
+            raise PermissionError(
+                f"Access denied: Codex session `{run_id}` belongs to another conversation and cannot be opened here."
+            )
+        if bool(meta.get("archived", False)) and not allow_archived:
+            raise PermissionError(
+                f"Codex session `{run_id}` is archived because its associated Antigravity conversation was archived."
+            )
+        return meta
+
+    def focus_run(self, run_id: str, conversation_id: str = "") -> dict[str, Any]:
+        rid = (run_id or "").strip()
+        meta = self._assert_run_accessible(rid, conversation_id=conversation_id, allow_archived=False)
+        owner = str(meta.get("conversation_id") or "").strip()
+        seq = self.store.notify_focus_change()
+        with self._lock:
+            self._focused_by_conv[owner] = (rid, seq)
+            panel_active = (now_ms() - self._panel_seen_by_conv.get(owner, 0)) < 5000
+        return {
+            "ok": True,
+            "action": "focus_run",
+            "run_id": rid,
+            "conversation_id": owner,
+            "focus_seq": seq,
+            "panel_active": panel_active,
+        }
+
+    def manage_workspace(
+        self,
+        run_id: str,
+        action: str = "status",
+        max_chars: int = 64000,
+        *,
+        conversation_id: str = "",
+    ) -> dict[str, Any]:
+        meta = self._assert_run_accessible(
+            run_id,
+            conversation_id=conversation_id,
+            allow_archived=(str(action or "").strip().lower() == "cleanup"),
+        )
+        act = (action or "status").strip().lower()
+        if act == "status":
+            return inspect_workspace(meta)
+        if act == "diff":
+            return diff_workspace(meta, max_chars=max_chars)
+        if act == "apply":
+            return apply_workspace(meta)
+        if act == "cleanup":
+            res = cleanup_workspace(meta)
+            if res.get("cleaned"):
+                self.store.update_meta(run_id, lambda m: m.__setitem__("workspace_cleaned", True))
+            return res
+        raise ValueError(f"Unsupported workspace action: {action}")
+
     def create_run(
         self,
         title: str,
@@ -1046,6 +1179,8 @@ class RunManager:
         stages: Optional[list[Any]] = None,
         *,
         mode: Optional[str] = None,
+        workspace: Optional[str] = None,
+        conversation_id: str = "",
         target_score: float = 9.5,
         sandbox: Optional[str] = None,
         approval_policy: Optional[str] = None,
@@ -1123,11 +1258,33 @@ class RunManager:
         eff_model = model or pref_model or cfg.get("model") or None
         eff_effort = reasoning_effort or pref_effort or cfg.get("reasoning_effort") or None
 
+        ws_mode = normalize_workspace_mode(workspace)
+        ws_info = prepare_workspace(
+            os.path.abspath(cwd) if cwd else os.getcwd(),
+            ws_mode,
+            run_id,
+            self.store.data_dir,
+        )
+
         meta: dict[str, Any] = {
             "run_id": run_id,
+            "conversation_id": (conversation_id or "").strip(),
+            "archived": False,
+            "archived_at": None,
+            "archived_reason": "",
             "mode": effective_mode,
             "title": title.strip() or "Codex Subagent",
-            "cwd": os.path.abspath(cwd) if cwd else os.getcwd(),
+            "cwd": ws_info["workspace_cwd"],
+            "workspace_mode": ws_info["workspace_mode"],
+            "workspace_backend": ws_info["workspace_backend"],
+            "workspace_parent_cwd": ws_info["workspace_parent_cwd"],
+            "workspace_parent_repo_root": ws_info["workspace_parent_repo_root"],
+            "workspace_root": ws_info["workspace_root"],
+            "workspace_branch": ws_info["workspace_branch"],
+            "workspace_base_commit": ws_info["workspace_base_commit"],
+            "workspace_base_tree": ws_info["workspace_base_tree"],
+            "workspace_manifest_path": ws_info["workspace_manifest_path"],
+            "workspace_cleaned": False,
             "goal": goal.strip(),
             "target_score": round(max(0.0, min(10.0, float(target_score))), 2),
             "sandbox": eff_sandbox,
@@ -1160,6 +1317,8 @@ class RunManager:
         run_id: str = "",
         title: str = "",
         cwd: str = "",
+        workspace: Optional[str] = None,
+        conversation_id: str = "",
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         sandbox: Optional[str] = None,
@@ -1175,9 +1334,11 @@ class RunManager:
             raise ValueError("Prompt cannot be empty.")
 
         resolved = (run_id or "").strip()
-        meta = self.store.load_meta(resolved) if resolved else None
-        if resolved and meta is None:
-            raise KeyError(f"Unknown run_id: {resolved}")
+        meta = (
+            self._assert_run_accessible(resolved, conversation_id=conversation_id, allow_archived=False)
+            if resolved
+            else None
+        )
 
         if meta is None:
             short_title = (title or "").strip() or text.splitlines()[0].strip()[:48] or "Codex Subagent"
@@ -1187,6 +1348,8 @@ class RunManager:
                 goal=text,
                 stages=None,
                 mode="subagent",
+                workspace=workspace,
+                conversation_id=conversation_id,
                 sandbox=sandbox,
                 approval_policy=approval_policy,
                 model=model,
@@ -1217,12 +1380,34 @@ class RunManager:
     def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
         return self.store.load_meta(run_id)
 
-    def resolve_run_id(self, run_id: str = "") -> Optional[str]:
+    def resolve_run_id(self, run_id: str = "", *, conversation_id: Optional[str] = None) -> Optional[str]:
+        scope_cid = conversation_id.strip() if isinstance(conversation_id, str) else None
         if run_id:
-            if self.store.has_run(run_id):
-                return run_id
-            return None
-        runs = self.store.list_runs(limit=1)
+            meta = self.store.load_meta_readonly(run_id)
+            if not meta or bool(meta.get("archived", False)):
+                return None
+            owner = str(meta.get("conversation_id") or "").strip()
+            if scope_cid is not None:
+                if scope_cid and owner != scope_cid:
+                    return None
+                if not scope_cid and owner:
+                    return None
+            return run_id
+        focus_key = scope_cid or ""
+        with self._lock:
+            focused_entry = self._focused_by_conv.get(focus_key)
+        if focused_entry:
+            f_rid = focused_entry[0]
+            f_meta = self.store.load_meta_readonly(f_rid)
+            if f_meta and not bool(f_meta.get("archived", False)):
+                f_owner = str(f_meta.get("conversation_id") or "").strip()
+                if scope_cid is None or f_owner == scope_cid:
+                    return f_rid
+        runs = self.store.list_runs(
+            limit=1,
+            conversation_id=scope_cid,
+            include_archived=False,
+        )
         return runs[0]["run_id"] if runs else None
 
     # ------------------------------------------------------------------
@@ -1521,6 +1706,9 @@ class RunManager:
             "turn_id": turn_state.turn_id,
             "elapsed_sec": elapsed_sec,
             "active_focus": meta.get("active_focus", "Working…"),
+            "workspace_mode": meta.get("workspace_mode", "inherit"),
+            "workspace_cwd": meta.get("cwd", ""),
+            "workspace_branch": meta.get("workspace_branch", ""),
             "events_so_far": len(events),
             "live_items_count": len(live_items),
             "recent_steps": recent,
@@ -1796,6 +1984,7 @@ class RunManager:
         message: str,
         *,
         cwd: str = "",
+        conversation_id: str = "",
         force_new: bool = False,
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
@@ -1817,7 +2006,11 @@ class RunManager:
             pref_approval = approval_policy or self._user_prefs.get("approval_policy")
 
         target_run_id = "" if force_new else (run_id or "").strip()
-        meta = self.store.load_meta(target_run_id) if target_run_id else None
+        meta = (
+            self._assert_run_accessible(target_run_id, conversation_id=conversation_id, allow_archived=False)
+            if target_run_id
+            else None
+        )
 
         if meta is not None:
             with self._lock:
@@ -1836,7 +2029,11 @@ class RunManager:
         else:
             effective_cwd = cwd.strip() if cwd and cwd.strip() else ""
             if not effective_cwd:
-                latest_runs = self.store.list_runs(limit=1)
+                latest_runs = self.store.list_runs(
+                    limit=1,
+                    conversation_id=(conversation_id.strip() if conversation_id and conversation_id.strip() else None),
+                    include_archived=False,
+                )
                 if latest_runs and latest_runs[0].get("cwd"):
                     effective_cwd = str(latest_runs[0]["cwd"])
                 else:
@@ -1849,6 +2046,7 @@ class RunManager:
                 goal=text,
                 stages=[{"stage_id": "stage-1", "title": "Conversation", "acceptance_criteria": ""}],
                 mode="subagent",
+                conversation_id=conversation_id,
                 target_score=9.5,
                 sandbox=pref_sandbox or cfg.get("sandbox") or "workspace-write",
                 approval_policy=pref_approval or cfg.get("approval_policy") or "never",
@@ -1902,8 +2100,34 @@ class RunManager:
         since_stream_seq: int = 0,
         wait_ms: int = 0,
         lite: bool = False,
+        conversation_id: str = "",
+        strict_panel_scope: bool = False,
     ) -> dict[str, Any]:
-        resolved = self.resolve_run_id(run_id)
+        req_cid = (conversation_id or "").strip()
+        self.sync_archive_states(conversation_id=(req_cid or None), force=False)
+
+        # Resolve effective conversation scope:
+        # 1. Explicit conversation_id always wins.
+        # 2. If opening a specific run_id without conversation_id, inherit that run's conversation_id.
+        # 3. If opening an unbound panel (forge_open_panel({}) with no run_id and no conversation_id),
+        #    isolate it into a fresh panel scope so runs from other conversations NEVER leak!
+        scope_cid: Optional[str]
+        if req_cid:
+            scope_cid = req_cid
+        elif run_id:
+            rmeta = self.store.load_meta_readonly(run_id)
+            scope_cid = str(rmeta.get("conversation_id") or "").strip() if rmeta else None
+        elif strict_panel_scope:
+            scope_cid = f"panel-{uuid.uuid4().hex[:8]}"
+        else:
+            scope_cid = None
+
+        focus_key = scope_cid or ""
+        if not lite:
+            with self._lock:
+                self._panel_seen_by_conv[focus_key] = now_ms()
+
+        resolved = self.resolve_run_id(run_id, conversation_id=scope_cid)
         if wait_ms and int(wait_ms) > 0:
             self.store.wait_for_change(
                 resolved,
@@ -1911,10 +2135,19 @@ class RunManager:
                 since_stream_seq=int(since_stream_seq or 0),
                 wait_ms=int(wait_ms),
             )
-            if not resolved:
-                resolved = self.resolve_run_id(run_id)
+            self.sync_archive_states(conversation_id=(scope_cid if scope_cid else None), force=False)
+            resolved = self.resolve_run_id(run_id, conversation_id=scope_cid)
 
-        runs_list = self.store.list_runs(limit=50) if (include_runs and not lite) else None
+        with self._lock:
+            focused_entry = self._focused_by_conv.get(focus_key)
+        focused_rid = focused_entry[0] if focused_entry else ""
+        focus_seq = focused_entry[1] if focused_entry else 0
+
+        runs_list = (
+            self.store.list_runs(limit=50, conversation_id=scope_cid, include_archived=False)
+            if (include_runs and not lite)
+            else None
+        )
         include_models = (not lite) and (include_runs or int(since_seq or 0) == 0)
         models_bundle = self.get_registered_models(force_refresh=False, allow_spawn=False) if include_models else None
         codex_usage = (
@@ -1926,7 +2159,11 @@ class RunManager:
 
         default_cwd = os.getcwd()
         if not resolved:
-            all_runs = runs_list if runs_list is not None else self.store.list_runs(limit=50)
+            all_runs = (
+                runs_list
+                if runs_list is not None
+                else self.store.list_runs(limit=50, conversation_id=scope_cid, include_archived=False)
+            )
             if all_runs and all_runs[0].get("cwd"):
                 default_cwd = str(all_runs[0]["cwd"])
             elif projects_list:
@@ -1934,6 +2171,7 @@ class RunManager:
             res_empty: dict[str, Any] = {
                 "has_run": False,
                 "run": None,
+                "conversation_id": scope_cid or "",
                 "events": [],
                 "live_items": [],
                 "pending_approvals": [],
@@ -1943,6 +2181,8 @@ class RunManager:
                 "workspace_cwd": default_cwd,
                 "projects": projects_list or [],
                 "plugin_settings": self.get_plugin_settings(),
+                "focused_run_id": focused_rid,
+                "focus_seq": focus_seq,
                 "server_time_ms": now_ms(),
             }
             if models_bundle is not None:
@@ -1964,6 +2204,7 @@ class RunManager:
         res_full: dict[str, Any] = {
             "has_run": True,
             "run": meta,
+            "conversation_id": (scope_cid or str((meta or {}).get("conversation_id") or "")),
             "events": compact_events,
             "live_items": live_items,
             "pending_approvals": self._list_pending_approvals(resolved),
@@ -1972,6 +2213,8 @@ class RunManager:
             "runs": runs_list,
             "workspace_cwd": default_cwd,
             "plugin_settings": self.get_plugin_settings(),
+            "focused_run_id": focused_rid,
+            "focus_seq": focus_seq,
             "server_time_ms": now_ms(),
         }
         if projects_list is not None:

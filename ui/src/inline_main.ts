@@ -1,42 +1,37 @@
 /**
- * Ultra-Light Codex Forge Inline Card MCP App (~15 KB single-file HTML).
+ * Ultra-Light Non-Expanding Codex Forge Inline Jumper (~12 KB single-file HTML).
  *
- * - Zero @modelcontextprotocol/ext-apps / zod overhead (tiny direct SEP-1865 JSON-RPC client)
- * - Zero embedded WOFF2 fonts (zero font decode cost on mount)
- * - Zero MCP RPCs & zero hidden DOM rendering while collapsed (fetches on demand when clicked)
+ * - Never expands inside the main conversation (0 accordion, 0 hidden DOM, 0 WOFF2 fonts, 0 zod)
+ * - 0 MCP RPCs when completed
+ * - Clicking focuses & opens the full interactive Codex Forge side pane (`app.html`) on this exact run_id
  */
 
-import type { LiveItem, RunMeta, TraceEvent } from "./types";
+import type { RunMeta } from "./types";
 
 const PROTOCOL_VERSION = "2026-01-26";
-const APP_VERSION = "0.1.7";
+const APP_VERSION = "0.1.8";
 
-// Minimal inline SVG icons (exact Material Symbols geometry matching main panel)
 const MS = (d: string, size = 14, cls = "ag-ico") =>
   `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`;
 
 const ICO = {
   subagent: (sz = 13) =>
     MS("M180-140V-320.85q0-29.84 21.24-51.03t51.07-21.19H707.69q29.83,0 51.07,21.24T780-320.77V-140H180ZM365.77-448.46q-77.09,0-131.43-54.34T180-634.23t54.34-131.43T365.77-820H594.23q77.09,0 131.43,54.34T780-634.23T725.66-502.8T594.23-448.46H365.77ZM240-200H720V-320.77q0-5.39-3.46-8.85t-8.85-3.46H252.31q-5.39,0-8.85,3.46T240-320.77V-200ZM365.77-508.46H594.23q52.69,0 89.23-36.54T720-634.23t-36.54-89.23T594.23-760H365.77q-52.69,0-89.23,36.54T240-634.23T276.54-545t89.23,36.54Zm24.65-101.1q9.96-9.95 9.96-24.65t-9.95-24.67t-24.65-9.96t-24.67,9.95t-9.96,24.65t9.95,24.67t24.65,9.96t24.67-9.95Zm228.46,0q9.96-9.95 9.96-24.65t-9.95-24.67t-24.65-9.96t-24.67,9.95t-9.96,24.65t9.95,24.67t24.65,9.96t24.67-9.95Z", sz),
+  openInNew: (sz = 13) =>
+    MS("M212.31-140Q182-140 161-161t-21-51.31V-747.69Q140-778 161-799t51.31-21H464.61v60H212.31q-4.62,0-8.46,3.85T200-747.69v535.38q0,4.62 3.85,8.46t8.46,3.85H747.69q4.62,0 8.46-3.85t3.85-8.46V-464.61h60v252.31Q820-182 799-161t-51.31,21H212.31ZM388.77-346.62l-42.15-42.15L717.85-760H560v-60H820v260H760V-717.85L388.77-346.62Z", sz, "ag-ico ag-open-ico"),
   chevronRight: (sz = 14) =>
-    MS("M517.85-480L354.92-642.92q-8.31-8.31-8.5-20.88t8.5-21.27T376-693.77t21.08,8.69L576.85-505.31q5.62,5.62 7.92,11.85T587.08-480t-2.31,13.46t-7.92,11.85L397.08-274.92q-8.31,8.31-20.88,8.5t-21.27-8.5T346.23-296t8.69-21.08L517.85-480Z", sz, "ag-ico ag-chevron"),
+    MS("M517.85-480L354.92-642.92q-8.31-8.31-8.5-20.88t8.5-21.27T376-693.77t21.08,8.69L576.85-505.31q5.62,5.62 7.92,11.85T587.08-480t-2.31,13.46t-7.92,11.85L397.08-274.92q-8.31,8.31-20.88,8.5t-21.27-8.5T346.23-296t8.69-21.08L517.85-480Z", sz, "ag-ico ag-chevron ag-open-ico"),
   xCircle: (sz = 13) =>
     MS("M336-293.85l144-144l144,144L666.15-336l-144-144l144-144L624-666.15l-144,144l-144-144L293.85-624l144,144l-144,144L336-293.85ZM480.07-100q-78.84,0-148.2-29.92T211.18-211.13T129.93-331.76T100-479.93t29.92-148.2t81.21-120.68t120.63-81.25T479.93-860t148.2,29.92t120.68,81.21t81.25,120.63T860-480.07t-29.92,148.2T748.87-211.18T628.24-129.93T480.07-100ZM480-160q134,0 227-93t93-227T707-707T480-800T253-707T160-480t93,227t227,93Z", sz, "ag-ico ag-ico-err"),
   checkCircleMono: (sz = 14) =>
     MS("M423.23-309.85L692.15-578.77L650-620.92L423.23-394.15l-114-114L267.08-466L423.23-309.85ZM480.07-100q-78.84,0-148.2-29.92T211.18-211.13T129.93-331.76T100-479.93t29.92-148.2t81.21-120.68t120.63-81.25T479.93-860t148.2,29.92t120.68,81.21t81.25,120.63T860-480.07t-29.92,148.2T748.87-211.18T628.24-129.93T480.07-100ZM480-160q134,0 227-93t93-227T707-707T480-800T253-707T160-480t93,227t227,93Z", sz, "ag-ico ag-ico-mono-check"),
-  terminal: (sz = 13) =>
-    MS("M172.31-180Q142-180 121-201t-21-51.31V-707.69Q100-738 121-759t51.31-21H787.69Q818-780 839-759t21,51.31v455.38Q860-222 839-201t-51.31,21H172.31Zm0-60H787.69q4.62,0 8.46-3.85t3.85-8.46V-640H160v387.69q0,4.62 3.85,8.46t8.46,3.85ZM300-294.23L258.23-336l103-104l-104-104L300-585.77L445.77-440L300-294.23ZM490-290v-60H710v60H490Z", sz),
-  fileDiff: (sz = 13) =>
-    MS("M510-530h60v-80h80v-60H570v-80H510v80H430v60h80v80ZM430-370H650v-60H430v60ZM332.31-220Q302-220 281-241t-21-51.31V-827.69Q260-858 281-879t51.31-21H610L820-690v397.69Q820-262 799-241t-51.31,21H332.31Zm0-60H747.69q4.62,0 8.46-3.85t3.85-8.46V-660L580-840H332.31q-4.62,0-8.46,3.85T320-827.69v535.38q0,4.62 3.85,8.46t8.46,3.85Z", sz),
-  loadingDots: (size = 16) => {
+  loadingDots: (size = 15) => {
     const dot = Math.max(3, Math.round(size / 4));
     const gap = Math.max(2, Math.round(size / 8));
     return `<span class="ag-loading-dots" aria-hidden="true" style="width:${size}px;height:${size}px;grid-template-columns:repeat(2,${dot}px);gap:${gap}px">${["0s", "-1.05s", "-0.35s", "-0.7s"]
       .map((d) => `<span class="ag-loading-dot" style="width:${dot}px;height:${dot}px;animation-delay:${d}"></span>`)
       .join("")}</span>`;
   },
-  taskRunning: (size = 14) =>
-    `<svg class="ag-ico ag-task-running" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.7 5.2L6.7 8L3.7 10.8"/><path class="ag-task-caret" d="M8.3 10.8H12.3"/></svg>`,
   progressRing: (ratio: number, size = 13) => {
     const r = 6;
     const circ = 2 * Math.PI * r;
@@ -70,42 +65,6 @@ function summaryLine(text?: string | null, limit = 64): string {
   return "";
 }
 
-function unwrapCmd(payload: Record<string, any>): string {
-  const actions = Array.isArray(payload?.actions) ? payload.actions : [];
-  for (const act of actions) {
-    if (act && typeof act.command === "string" && act.command.trim()) return act.command.trim();
-  }
-  let raw = String(payload?.command || "").trim();
-  const m = raw.match(/^(?:"[^"]*(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?"|(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?)\s+(?:-[A-Za-z]+\s+)*(?:-Command|-c|-lc|\/c)\s+([\s\S]+)$/i);
-  if (m) {
-    raw = m[1].trim();
-    if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) raw = raw.slice(1, -1);
-  }
-  return raw;
-}
-
-function renderSimpleMarkdown(md: string): string {
-  const parts: string[] = [];
-  const fenceRe = /```[A-Za-z0-9_+#.-]*\n([\s\S]*?)```/g;
-  let last = 0;
-  let m: RegExpExecArray | null;
-  while ((m = fenceRe.exec(md)) !== null) {
-    if (m.index > last) {
-      parts.push(esc(md.slice(last, m.index)).replace(/`([^`\n]+)`/g, "<code>$1</code>"));
-    }
-    parts.push(`<pre><code>${esc(m[1].replace(/\n$/, ""))}</code></pre>`);
-    last = fenceRe.lastIndex;
-  }
-  if (last < md.length) {
-    parts.push(esc(md.slice(last)).replace(/`([^`\n]+)`/g, "<code>$1</code>"));
-  }
-  return parts.join("");
-}
-
-// ---------------------------------------------------------------------------
-// Tiny Zero-Dependency SEP-1865 MCP App Client
-// ---------------------------------------------------------------------------
-
 class MiniMcpClient {
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
@@ -133,7 +92,6 @@ class MiniMcpClient {
         }
         return;
       }
-
       if (msg.method === "ping" || msg.method === "ui/resource-teardown") {
         if (msg.id != null) this.post({ jsonrpc: "2.0", id: msg.id, result: {} });
         return;
@@ -212,13 +170,11 @@ class MiniMcpClient {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Ultra-Light Inline Card Controller
-// ---------------------------------------------------------------------------
-
-class CodexInlineCard {
+class CodexInlineJumper {
   private root: HTMLElement;
   private client = new MiniMcpClient();
+  private hostLocale = typeof navigator !== "undefined" ? navigator.language || "zh-CN" : "zh-CN";
+  private conversationId = "";
   private runId = "";
   private toolName = "";
   private stageId = "";
@@ -226,19 +182,14 @@ class CodexInlineCard {
   private promptSummary = "";
   private payload: any = null;
   private run: RunMeta | null = null;
-  private events: TraceEvent[] = [];
-  private eventsById = new Set<string>();
-  private liveItems: LiveItem[] = [];
   private latestSeq = 0;
   private streamSeq = 0;
   private serverOffsetMs = 0;
-
-  private expanded = false;
-  private loadingTrace = false;
-  private openItems = new Set<string>();
   private pollTimer: number | null = null;
   private pollInFlight = false;
   private clockTimer: number | null = null;
+  private hintText = "";
+  private hintTimer: number | null = null;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -263,54 +214,50 @@ class CodexInlineCard {
         this.promptSummary = summaryLine(sc.prompt_summary);
       }
       if (typeof sc.run_id === "string" && sc.run_id) this.runId = sc.run_id;
+      if (typeof sc.conversation_id === "string" && sc.conversation_id.trim()) {
+        this.conversationId = sc.conversation_id.trim();
+      }
       if (sc.run && typeof sc.run === "object") {
         this.run = sc.run as RunMeta;
         if (!this.runId && this.run.run_id) this.runId = this.run.run_id;
+        if (!this.conversationId && typeof this.run.conversation_id === "string" && this.run.conversation_id.trim()) {
+          this.conversationId = this.run.conversation_id.trim();
+        }
       }
       if (typeof sc.server_time_ms === "number") this.serverOffsetMs = sc.server_time_ms - Date.now();
       this.payload = sc;
 
       this.render();
-      // ZERO RPCs when collapsed and already completed!
       if (this.isRoundRunning()) {
         this.startClock();
-        this.schedulePoll(120);
+        this.schedulePoll(160);
       }
     };
 
     this.client.onToolCancelled = () => {
-      if (this.runId && (this.expanded || this.isRoundRunning())) {
-        void this.pollNow(0);
-      }
+      if (this.runId && this.isRoundRunning()) void this.pollNow(0);
     };
 
     this.root.addEventListener("click", (e) => {
       const target = e.target as HTMLElement | null;
       if (!target) return;
-      if (target.closest("#ag-inline-head-btn")) {
-        this.expanded = !this.expanded;
-        this.render();
-        if (this.expanded && this.events.length === 0 && this.runId) {
-          this.loadingTrace = true;
-          this.renderBody();
-          void this.pollNow(0);
-        }
-        return;
-      }
-      const toggleBtn = target.closest<HTMLElement>("[data-toggle-item]");
-      if (toggleBtn) {
-        const k = toggleBtn.dataset.toggleItem || "";
-        if (k) {
-          if (this.openItems.has(k)) this.openItems.delete(k);
-          else this.openItems.add(k);
-          this.renderBody();
-        }
+      if (target.closest("#ag-inline-head-btn") || target.closest("[data-open-side-pane]")) {
+        void this.openInSidePane();
       }
     });
   }
 
+  private isZh(): boolean {
+    return /^zh/i.test(this.hostLocale || "");
+  }
+
   private applyHostContext(ctx: any): void {
     if (!ctx || typeof ctx !== "object") return;
+    if (ctx.locale) this.hostLocale = String(ctx.locale);
+    const hostCid = String(
+      ctx.conversationId || ctx.conversation_id || ctx["com.google.antigravity/conversationId"] || ""
+    ).trim();
+    if (hostCid) this.conversationId = hostCid;
     if (ctx.theme) {
       document.documentElement.dataset.theme = ctx.theme;
       document.documentElement.classList.toggle("dark", ctx.theme === "dark");
@@ -338,6 +285,46 @@ class CodexInlineCard {
     }
   }
 
+  private showHint(msg: string): void {
+    this.hintText = msg;
+    const el = document.getElementById("ag-inline-hint");
+    if (el) el.textContent = msg;
+    if (this.hintTimer !== null) window.clearTimeout(this.hintTimer);
+    this.hintTimer = window.setTimeout(() => {
+      this.hintText = "";
+      const cur = document.getElementById("ag-inline-hint");
+      if (cur) cur.textContent = "";
+    }, 2400);
+  }
+
+  private async openInSidePane(): Promise<void> {
+    if (!this.runId) return;
+    let panelActive = false;
+    try {
+      const [focusResp] = await Promise.all([
+        this.client.callTool("forge_app_user_action", {
+          action: "focus_run",
+          run_id: this.runId,
+          ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
+        }),
+        this.client
+          .callTool("forge_open_panel", {
+            run_id: this.runId,
+            ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
+          })
+          .catch(() => null),
+      ]);
+      panelActive = Boolean(focusResp?.structuredContent?.panel_active);
+    } catch {
+      // ignore transient error
+    }
+    if (panelActive) {
+      this.showHint(this.isZh() ? "已在右侧面板展开" : "Opened in side pane");
+    } else {
+      this.showHint(this.isZh() ? "已定位 · 点击右侧 + 打开 Codex Forge" : "Focused · Open Codex Forge in side pane");
+    }
+  }
+
   private isRoundRunning(): boolean {
     if (!this.run) return false;
     const r = this.run;
@@ -345,10 +332,6 @@ class CodexInlineCard {
     const pStatus = String(this.payload?.result?.status || "");
     if (this.payload?.result?.receipt || pStatus === "completed" || pStatus === "failed") return false;
     const stageId = this.stageId || r.active_stage_id || "";
-    const hasReceipt = this.events.some(
-      (ev) => ev.kind === "receipt" && (!stageId || ev.stage_id === stageId) && (!this.round || ev.round === this.round)
-    );
-    if (hasReceipt) return false;
     const stageObj = r.stages?.find((s) => s.stage_id === stageId) || r.stages?.[0];
     if (this.round > 0 && Number(stageObj?.current_round || 0) > this.round) return false;
     return r.status === "running";
@@ -377,9 +360,7 @@ class CodexInlineCard {
       this.pollTimer = null;
       return;
     }
-    this.pollTimer = window.setTimeout(() => {
-      void this.pollNow(1500);
-    }, delayMs);
+    this.pollTimer = window.setTimeout(() => void this.pollNow(1500), delayMs);
   }
 
   private async pollNow(waitMs: number): Promise<void> {
@@ -388,6 +369,7 @@ class CodexInlineCard {
     try {
       const resp = await this.client.callTool("forge_app_state", {
         run_id: this.runId,
+        ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
         since_seq: this.latestSeq,
         since_stream_seq: this.streamSeq,
         wait_ms: waitMs,
@@ -398,26 +380,15 @@ class CodexInlineCard {
       if (data && typeof data === "object") {
         if (typeof data.server_time_ms === "number") this.serverOffsetMs = data.server_time_ms - Date.now();
         if (data.run) this.run = data.run as RunMeta;
-        if (Array.isArray(data.events)) {
-          for (const ev of data.events as TraceEvent[]) {
-            if (ev?.event_id && !this.eventsById.has(ev.event_id)) {
-              this.eventsById.add(ev.event_id);
-              this.events.push(ev);
-            }
-          }
-          this.events.sort((a, b) => a.seq - b.seq);
-        }
         if (typeof data.latest_seq === "number") this.latestSeq = Math.max(this.latestSeq, data.latest_seq);
         if (typeof data.stream_seq === "number") this.streamSeq = data.stream_seq;
-        this.liveItems = Array.isArray(data.live_items) ? data.live_items : [];
       }
     } catch {
       // ignore transient error
     } finally {
       this.pollInFlight = false;
-      this.loadingTrace = false;
       this.render();
-      if (this.isRoundRunning()) this.schedulePoll(120);
+      if (this.isRoundRunning()) this.schedulePoll(160);
     }
   }
 
@@ -425,7 +396,6 @@ class CodexInlineCard {
     const surface = document.getElementById("ag-inline-surface");
     if (!surface) return;
 
-    // 1. Checklist card for forge_create_run
     if (this.toolName === "forge_create_run" && this.run) {
       const r = this.run;
       const done = r.stages.filter((s) => s.status === "passed" || s.status === "user_approved" || s.status === "completed").length;
@@ -443,30 +413,27 @@ class CodexInlineCard {
             return `<div class="ag-step-check-row ${st.status === "running" ? "is-active" : ""}">${ico}<span>${esc(st.title)}</span></div>`;
           })
           .join("");
-        surface.innerHTML = `<div class="ag-disc-head-line"><span class="ag-disc-row" style="cursor:default;pointer-events:none">${ICO.subagent(13)}<span>${esc(r.title)}</span></span><span class="ag-steps-pill">${ICO.progressRing(r.stages.length ? done / r.stages.length : 0, 13)}<span>${done}/${r.stages.length} steps</span></span></div><div class="ag-steps-card">${rows}</div>`;
+        surface.innerHTML = `<div class="ag-disc-head-line"><button type="button" class="ag-disc-row is-clickable" data-open-side-pane="1" title="${this.isZh() ? "在右侧面板查看" : "Open in side pane"}">${ICO.subagent(13)}<span>${esc(r.title)}</span>${ICO.openInNew(12)}</button><span class="ag-steps-pill">${ICO.progressRing(r.stages.length ? done / r.stages.length : 0, 13)}<span>${done}/${r.stages.length} steps</span></span></div><div class="ag-steps-card">${rows}</div>`;
         this.client.reportSizeNow();
       }
       return;
     }
 
-    // 2. Standard 1-line native Codex subagent card
-    let accEl = document.getElementById("ag-inline-acc");
     let headBtn = document.getElementById("ag-inline-head-btn");
-    if (!accEl || !headBtn) {
-      surface.innerHTML = `<div class="${this.expanded ? "is-open" : ""}" id="ag-inline-acc"><button type="button" class="ag-inline-head" id="ag-inline-head-btn" aria-expanded="${this.expanded}"></button><div class="ag-accordion-body"><div class="ag-accordion-inner"><div class="ag-inline-body" id="ag-inline-timeline"></div></div></div></div>`;
-      accEl = document.getElementById("ag-inline-acc");
+    if (!headBtn) {
+      surface.innerHTML = `<div class="ag-inline-row-wrap"><button type="button" class="ag-inline-head" id="ag-inline-head-btn"></button><span class="ag-inline-hint" id="ag-inline-hint"></span></div>`;
       headBtn = document.getElementById("ag-inline-head-btn");
     }
-    if (!accEl || !headBtn) return;
+    if (!headBtn) return;
 
-    accEl.classList.toggle("is-open", this.expanded);
-    headBtn.setAttribute("aria-expanded", this.expanded ? "true" : "false");
+    const tip = this.isZh() ? "在右侧 Codex Forge 面板中查看" : "Open in Codex Forge side pane";
+    headBtn.setAttribute("title", tip);
 
     if (!this.run) {
       const label = this.promptSummary ? `Starting Codex · ${this.promptSummary}` : "Starting Codex Subagent…";
       if (headBtn.dataset.sig !== `init|${label}`) {
         headBtn.dataset.sig = `init|${label}`;
-        headBtn.innerHTML = `${ICO.loadingDots(15)}<span class="ag-inline-title ag-shimmer">${esc(label)}</span>${ICO.chevronRight(14)}`;
+        headBtn.innerHTML = `${ICO.loadingDots(15)}<span class="ag-inline-title ag-shimmer">${esc(label)}</span>${ICO.openInNew(13)}`;
         this.client.reportSizeNow();
       }
       return;
@@ -476,10 +443,7 @@ class CodexInlineCard {
     const stageId = this.stageId || r.active_stage_id || "";
     const stageObj = r.stages?.find((s) => s.stage_id === stageId) || r.stages?.[0];
     const running = this.isRoundRunning();
-    const receiptEvent = this.events.find(
-      (ev) => ev.kind === "receipt" && (!stageId || ev.stage_id === stageId) && (!this.round || ev.round === this.round)
-    );
-    const receiptObj = (receiptEvent?.payload || this.payload?.result?.receipt || null) as Record<string, any> | null;
+    const receiptObj = (this.payload?.result?.receipt || null) as Record<string, any> | null;
     const turnStatus = String(receiptObj?.turn_status || this.payload?.result?.status || "");
     const isFailed = !running && (turnStatus === "failed" || turnStatus === "interrupted");
 
@@ -503,6 +467,12 @@ class CodexInlineCard {
       titleText = `Codex Subagent${roundBadge}`;
     }
 
+    const wsMode = String(r.workspace_mode || "inherit");
+    const wsBadge =
+      wsMode === "share" || wsMode === "branch"
+        ? `<span class="ag-inline-ws-tag" title="${esc(r.workspace_branch || r.cwd || wsMode)}">${esc(wsMode)}</span>`
+        : "";
+
     const metaParts: string[] = [];
     if (!running) {
       const durStr = fmtDur(Number(receiptObj?.duration_ms || 0));
@@ -519,7 +489,7 @@ class CodexInlineCard {
         ? fmtDur(Math.max(0, Date.now() + this.serverOffsetMs - r.turn_started_at_ms))
         : "";
 
-    const headSig = `${r.run_id}|${stageId}|${this.round}|${running}|${isFailed}|${titleText}|${metaText}`;
+    const headSig = `${r.run_id}|${stageId}|${this.round}|${running}|${isFailed}|${wsMode}|${titleText}|${metaText}`;
     if (headBtn.dataset.sig !== headSig) {
       headBtn.dataset.sig = headSig;
       const lead = running ? ICO.loadingDots(15) : isFailed ? ICO.xCircle(13) : ICO.subagent(13);
@@ -528,116 +498,18 @@ class CodexInlineCard {
         : metaText
           ? `<span class="ag-inline-meta ${isFailed ? "is-err" : ""}">${esc(metaText)}</span>`
           : "";
-      headBtn.innerHTML = `${lead}<span class="ag-inline-title ${running ? "ag-shimmer" : ""}">${esc(titleText)}</span>${tail}${ICO.chevronRight(14)}`;
+      headBtn.innerHTML = `${lead}<span class="ag-inline-title ${running ? "ag-shimmer" : ""}">${esc(titleText)}</span>${wsBadge}${tail}${ICO.openInNew(13)}`;
     }
-
-    // ONLY build body DOM when expanded!
-    if (this.expanded) {
-      this.renderBody();
+    if (this.hintText) {
+      const el = document.getElementById("ag-inline-hint");
+      if (el) el.textContent = this.hintText;
     }
-    this.client.reportSizeNow();
-  }
-
-  private renderBody(): void {
-    const body = document.getElementById("ag-inline-timeline");
-    if (!body || !this.expanded) return;
-
-    const stageId = this.stageId || this.run?.active_stage_id || "";
-    const filteredEvents = this.events.filter(
-      (ev) => (!stageId || !ev.stage_id || ev.stage_id === stageId) && (!this.round || !ev.round || ev.round === this.round)
-    );
-    const filteredLive = this.liveItems.filter(
-      (li) => (!stageId || !li.stage_id || li.stage_id === stageId) && (!this.round || !li.round || li.round === this.round)
-    );
-
-    if (filteredEvents.length === 0 && filteredLive.length === 0) {
-      if (this.loadingTrace) {
-        body.innerHTML = `<div class="ag-loading-hint">${ICO.loadingDots(14)}<span>Loading trajectory…</span></div>`;
-        this.client.reportSizeNow();
-        return;
-      }
-      const receiptObj = this.payload?.result?.receipt;
-      const excerpt = String(receiptObj?.codex_reply_excerpt || "").trim();
-      const pieces: string[] = [];
-      if (this.promptSummary) pieces.push(`<div class="ag-inline-prompt">${esc(this.promptSummary)}</div>`);
-      if (excerpt) pieces.push(`<div class="ag-reply-box">${renderSimpleMarkdown(excerpt)}</div>`);
-      body.innerHTML = pieces.join("") || `<div class="ag-loading-hint">No steps recorded.</div>`;
-      this.client.reportSizeNow();
-      return;
-    }
-
-    const html: string[] = [];
-    const seen = new Set<string>();
-
-    const renderStep = (key: string, kind: string, summary: string, payload: Record<string, any>, isLive: boolean) => {
-      if (kind === "stage_prompt" || kind === "steer") {
-        const text = String(payload.prompt || payload.message || summary || "").trim();
-        if (text) html.push(`<div class="ag-inline-prompt">${esc(text)}</div>`);
-        return;
-      }
-      if (kind === "reasoning") {
-        const text = String(payload.text || payload.summary || "").trim();
-        if (!text) return;
-        const isOpen = this.openItems.has(key);
-        const label = isLive ? "Thinking…" : "Thought";
-        html.push(
-          `<div class="${isOpen ? "is-open" : ""}"><button type="button" class="ag-disc-row" data-toggle-item="${esc(key)}"><span class="ag-disc-label ${isLive ? "ag-shimmer" : ""}">${label}</span>${ICO.chevronRight(14)}</button><div class="ag-accordion-body"><div class="ag-accordion-inner"><div class="ag-thought-body">${esc(text)}</div></div></div></div>`
-        );
-        return;
-      }
-      if (kind === "command") {
-        const cmd = unwrapCmd(payload) || summary;
-        const shortCmd = cmd.length > 74 ? `${cmd.slice(0, 73)}…` : cmd;
-        const out = String(payload.output || "").trim();
-        const isOpen = this.openItems.has(key);
-        const ico = isLive ? ICO.taskRunning(14) : ICO.terminal(13);
-        html.push(
-          `<div class="${isOpen ? "is-open" : ""}"><button type="button" class="ag-disc-row" data-toggle-item="${esc(key)}">${ico}<span class="ag-disc-label ${isLive ? "ag-shimmer" : ""}">${esc(isLive ? `Running ${shortCmd}` : `Ran ${shortCmd}`)}</span>${ICO.chevronRight(14)}</button><div class="ag-accordion-body"><div class="ag-accordion-inner"><div class="ag-term-card"><div class="ag-term-head">$ ${esc(cmd)}</div>${out ? `<pre class="ag-term-pre">${esc(out.slice(0, 6000))}</pre>` : ""}</div></div></div></div>`
-        );
-        return;
-      }
-      if (kind === "file_change") {
-        const changes = Array.isArray(payload.changes) ? payload.changes : [];
-        for (const ch of changes) {
-          const fp = String(ch?.path || "");
-          if (!fp) continue;
-          const add = Number(ch.added || 0);
-          const del = Number(ch.removed || 0);
-          html.push(
-            `<div class="ag-file-row">${ICO.fileDiff(13)}<span>${esc(fp)}</span>${add ? `<span class="ag-diff-stat-add">+${add}</span>` : ""}${del ? `<span class="ag-diff-stat-del">-${del}</span>` : ""}</div>`
-          );
-        }
-        return;
-      }
-      if (kind === "message") {
-        const text = String(payload.text || summary || "").trim();
-        if (text) html.push(`<div class="ag-reply-box">${renderSimpleMarkdown(text)}</div>`);
-        return;
-      }
-      if (kind === "error" || kind === "interrupt") {
-        const text = String(payload.message || summary || kind);
-        html.push(`<div class="ag-err-banner">${esc(text)}</div>`);
-      }
-    };
-
-    for (const ev of filteredEvents) {
-      const k = ev.item_id ? `item:${ev.item_id}` : `ev:${ev.event_id}`;
-      seen.add(k);
-      renderStep(k, ev.kind, ev.summary, ev.payload || {}, false);
-    }
-    for (const li of filteredLive) {
-      const k = `item:${li.item_id}`;
-      if (seen.has(k)) continue;
-      renderStep(k, li.kind, li.summary, li.payload || {}, true);
-    }
-
-    body.innerHTML = html.join("");
     this.client.reportSizeNow();
   }
 }
 
 const mount = document.getElementById("app");
 if (mount) {
-  const card = new CodexInlineCard(mount);
+  const card = new CodexInlineJumper(mount);
   void card.start();
 }

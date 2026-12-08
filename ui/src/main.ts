@@ -587,8 +587,12 @@ class CodexForgeApp {
   private serverOffsetMs = 0;
 
   // Persistent UI state
+  private conversationId = "";
   private settingsOpen = false;
   private subagentTriggerMode: SubagentTriggerMode = "auto";
+  private lastFocusSeq = 0;
+  private inlineHintText = "";
+  private inlineHintTimer: number | null = null;
   private sessionsMenuOpen = false;
   private hostLocale = typeof navigator !== "undefined" ? navigator.language || "zh-CN" : "zh-CN";
   private workspaceCwd = "";
@@ -635,7 +639,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.7" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.8" }, {});
     this.setupSdkHandlers();
   }
 
@@ -686,9 +690,15 @@ class CodexForgeApp {
         this.forceEmptyNewChat = false;
         if (sc.run_id !== this.activeRunId) this.resetRunBuffer(sc.run_id);
       }
+      if (typeof sc.conversation_id === "string" && sc.conversation_id.trim()) {
+        this.conversationId = sc.conversation_id.trim();
+      }
       if (sc.run && typeof sc.run === "object") {
         this.run = sc.run as RunMeta;
         if (!this.activeRunId && this.run.run_id) this.activeRunId = this.run.run_id;
+        if (!this.conversationId && typeof this.run.conversation_id === "string" && this.run.conversation_id.trim()) {
+          this.conversationId = this.run.conversation_id.trim();
+        }
       }
       if (Array.isArray(sc.runs)) this.runs = sc.runs;
       if (Array.isArray(sc.projects)) this.antigravityProjects = sc.projects;
@@ -703,6 +713,7 @@ class CodexForgeApp {
       if (Array.isArray(sc.pending_approvals)) this.pendingApprovals = sc.pending_approvals;
       if (typeof sc.latest_seq === "number") this.latestSeq = Math.max(this.latestSeq, sc.latest_seq);
       if (typeof sc.stream_seq === "number") this.lastStreamSeq = sc.stream_seq;
+      if (typeof sc.focus_seq === "number") this.lastFocusSeq = Math.max(this.lastFocusSeq, sc.focus_seq);
       if (typeof sc.server_time_ms === "number") this.serverOffsetMs = sc.server_time_ms - Date.now();
 
       const hasCompletePanelState =
@@ -746,6 +757,12 @@ class CodexForgeApp {
     }
     if (ctx.locale) {
       this.hostLocale = String(ctx.locale);
+    }
+    const hostCid = String(
+      ctx.conversationId || ctx.conversation_id || ctx["com.google.antigravity/conversationId"] || ""
+    ).trim();
+    if (hostCid) {
+      this.conversationId = hostCid;
     }
     if (ctx.containerDimensions?.maxHeight && !this.explicitPanelMode) {
       this.setMode("inline");
@@ -874,6 +891,7 @@ class CodexForgeApp {
         name: "forge_app_state",
         arguments: {
           run_id: this.forceEmptyNewChat ? "" : this.activeRunId,
+          ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
           since_seq: this.latestSeq,
           since_stream_seq: this.lastStreamSeq,
           wait_ms: this.forceEmptyNewChat ? 0 : waitMs,
@@ -897,6 +915,9 @@ class CodexForgeApp {
     if (typeof data.server_time_ms === "number") {
       this.serverOffsetMs = data.server_time_ms - Date.now();
     }
+    if (typeof data.conversation_id === "string" && data.conversation_id.trim()) {
+      this.conversationId = data.conversation_id.trim();
+    }
     if (Array.isArray(data.runs)) this.runs = data.runs;
     if (Array.isArray(data.projects)) this.antigravityProjects = data.projects;
     if (typeof data.workspace_cwd === "string" && data.workspace_cwd.trim()) {
@@ -911,6 +932,20 @@ class CodexForgeApp {
       const m = String(data.plugin_settings.subagent_trigger_mode || "").toLowerCase();
       if (m === "auto" || m === "manual") {
         this.subagentTriggerMode = m;
+      }
+    }
+    if (
+      this.mode === "panel" &&
+      typeof data.focus_seq === "number" &&
+      data.focus_seq > this.lastFocusSeq
+    ) {
+      this.lastFocusSeq = data.focus_seq;
+      const targetRid = String(data.focused_run_id || "").trim();
+      if (targetRid && (targetRid !== this.activeRunId || this.forceEmptyNewChat)) {
+        this.forceEmptyNewChat = false;
+        this.resetRunBuffer(targetRid);
+        void this.pollNow(true, 0);
+        return;
       }
     }
     if (this.forceEmptyNewChat) {
@@ -1039,37 +1074,23 @@ class CodexForgeApp {
       return;
     }
 
-    // 2. Native Antigravity Subagent Inline Stream ("Codex #1 · Task · 2m >")
-    let accEl = document.getElementById("ag-inline-acc");
+    // 2. Non-Expanding Inline Jumper ("Codex #1 · Task · 2m ↗") -> click opens/focuses right side pane
     let headBtn = document.getElementById("ag-inline-head-btn");
-    let bodyHost = document.getElementById("ag-inline-timeline");
-    if (!accEl || !headBtn || !bodyHost) {
+    if (!headBtn) {
       surface.innerHTML = `
-        <div class="${this.inlineExpanded ? "is-open" : ""}" id="ag-inline-acc" data-acc-container="1">
-          <button type="button" class="ag-inline-head" id="ag-inline-head-btn" aria-expanded="${this.inlineExpanded ? "true" : "false"}"></button>
-          <div class="ag-accordion-body">
-            <div class="ag-accordion-inner">
-              <div class="ag-inline-body" id="ag-inline-timeline"></div>
-            </div>
-          </div>
+        <div class="ag-inline-row-wrap">
+          <button type="button" class="ag-inline-head" id="ag-inline-head-btn"></button>
+          <span class="ag-inline-hint" id="ag-inline-hint"></span>
         </div>`;
-      accEl = document.getElementById("ag-inline-acc");
       headBtn = document.getElementById("ag-inline-head-btn");
-      bodyHost = document.getElementById("ag-inline-timeline");
       headBtn?.addEventListener("click", () => {
-        this.inlineUserToggled = true;
-        this.inlineExpanded = !this.inlineExpanded;
-        document.getElementById("ag-inline-acc")?.classList.toggle("is-open", this.inlineExpanded);
-        headBtn?.setAttribute("aria-expanded", this.inlineExpanded ? "true" : "false");
-        if (this.inlineExpanded) {
-          this.renderInlineSurface();
-          if (this.events.length === 0) {
-            void this.pollNow(false, 0);
-          }
-        }
+        void this.openInlineRunInSidePane();
       });
     }
-    if (!accEl || !headBtn || !bodyHost) return;
+    if (!headBtn) return;
+
+    const isZh = /^zh/i.test(this.hostLocale || "");
+    headBtn.setAttribute("title", isZh ? "在右侧 Codex Forge 面板中查看" : "Open in Codex Forge side pane");
 
     if (!this.run) {
       if (headBtn.dataset.sig !== "connecting") {
@@ -1077,7 +1098,7 @@ class CodexForgeApp {
         const label = this.inlinePromptSummary
           ? `Starting Codex · ${this.inlinePromptSummary}`
           : "Starting Codex Subagent…";
-        headBtn.innerHTML = `${icons.loadingDots(16)}${shimmerText(escapeHtml(label))}${icons.chevronRight(14)}`;
+        headBtn.innerHTML = `${icons.loadingDots(16)}${shimmerText(escapeHtml(label))}${icons.external(13)}`;
       }
       return;
     }
@@ -1085,22 +1106,7 @@ class CodexForgeApp {
     const r = this.run;
     const stageId = this.inlineStageId || r.active_stage_id || "";
     const stageObj = r.stages.find((s) => s.stage_id === stageId) || r.stages[0];
-    // Only build heavy turn/markdown trees when expanded (0 DOM work while collapsed!)
-    const turns = this.inlineExpanded
-      ? buildNativeTurns(
-          this.events,
-          this.liveItems,
-          stageId || null,
-          this.inlineRound > 0 ? this.inlineRound : null
-        )
-      : [];
-    const turn0 = turns[0];
     const thisRoundRunning = this.isInlineRoundRunning();
-
-    // Stay collapsed by default in the main conversation even while running;
-    // only expand when the user explicitly clicks the inline row.
-    accEl.classList.toggle("is-open", this.inlineExpanded);
-    headBtn.setAttribute("aria-expanded", this.inlineExpanded ? "true" : "false");
 
     const nowServer = Date.now() + this.serverOffsetMs;
     const elapsed =
@@ -1108,9 +1114,7 @@ class CodexForgeApp {
         ? formatWorkedDuration(Math.max(0, nowServer - r.turn_started_at_ms))
         : "";
 
-    const promptText =
-      extractPromptSummary(turn0?.prompt?.payload?.prompt || turn0?.prompt?.payload?.message, 60) ||
-      extractPromptSummary(this.inlinePromptSummary, 60);
+    const promptText = extractPromptSummary(this.inlinePromptSummary, 60);
     const baseTitle = (stageObj?.title || r.title || "").trim();
     const isGenericTitle = !baseTitle || /^codex(?:\s+subagent)?$/i.test(baseTitle);
     const totalRounds = Number(stageObj?.current_round || 0);
@@ -1130,13 +1134,12 @@ class CodexForgeApp {
       titleText = `Codex Subagent${roundBadge}`;
     }
 
-    // Concise per-round meta summary (duration + commands/files or failure status)
-    const receiptObj = (turn0?.receipt?.payload || this.inlinePayload?.result?.receipt || null) as Record<string, any> | null;
+    const receiptObj = (this.inlinePayload?.result?.receipt || null) as Record<string, any> | null;
     const turnStatus = String(receiptObj?.turn_status || this.inlinePayload?.result?.status || "");
     const isFailed = !thisRoundRunning && (turnStatus === "failed" || turnStatus === "interrupted");
     const metaParts: string[] = [];
     if (!thisRoundRunning) {
-      const durMs = Number(receiptObj?.duration_ms || turn0?.workDurationMs || 0);
+      const durMs = Number(receiptObj?.duration_ms || 0);
       const durStr = formatWorkedDuration(durMs);
       if (durStr) metaParts.push(durStr);
       const filesCount = Array.isArray(receiptObj?.files_touched) ? receiptObj.files_touched.length : 0;
@@ -1165,44 +1168,60 @@ class CodexForgeApp {
               ? `<span class="ag-inline-meta ${isFailed ? "is-err" : ""}">${escapeHtml(metaText)}</span>`
               : ""
         }
-        ${icons.chevronRight(14)}`;
+        ${icons.external(13)}`;
     }
+    if (this.inlineHintText) {
+      const hintEl = document.getElementById("ag-inline-hint");
+      if (hintEl) hintEl.textContent = this.inlineHintText;
+    }
+  }
 
-    if (!this.inlineExpanded) {
-      return;
+  private async openInlineRunInSidePane(): Promise<void> {
+    const rid = this.activeRunId || this.run?.run_id || "";
+    if (!rid) return;
+    const isZh = /^zh/i.test(this.hostLocale || "");
+    let panelActive = false;
+    try {
+      const [focusResp] = await Promise.all([
+        this.app.callServerTool({
+          name: "forge_app_user_action",
+          arguments: {
+            action: "focus_run",
+            run_id: rid,
+            ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
+          },
+        }),
+        this.app
+          .callServerTool({
+            name: "forge_open_panel",
+            arguments: {
+              run_id: rid,
+              ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
+            },
+          })
+          .catch(() => null),
+      ]);
+      const sc = extractStructured(focusResp);
+      panelActive = Boolean(sc?.panel_active);
+    } catch {
+      // ignore transient error
     }
-
-    if (turns.length > 0) {
-      delete bodyHost.dataset.fallbackSig;
-      this.patchTurnsContainer(bodyHost, turns, true);
-    } else {
-      // Fallback when historical/initial inline card expands before trace events finish loading
-      const excerpt = String(receiptObj?.codex_reply_excerpt || "").trim();
-      const recentSteps = Array.isArray(this.inlinePayload?.result?.recent_steps)
-        ? (this.inlinePayload.result.recent_steps as Array<Record<string, any>>)
-        : [];
-      const fbSig = `${promptText}|${excerpt.slice(0, 80)}|${recentSteps.length}`;
-      if (bodyHost.dataset.fallbackSig !== fbSig) {
-        bodyHost.dataset.fallbackSig = fbSig;
-        const pieces: string[] = [];
-        if (promptText) {
-          pieces.push(`<div class="ag-inline-prompt">${escapeHtml(promptText)}</div>`);
-        }
-        if (excerpt) {
-          pieces.push(
-            `<div class="ag-inline-fallback"><div class="ag-inline-fallback-meta">${escapeHtml(metaText || "Completed")}</div><div class="ag-inline-fallback-excerpt">${escapeHtml(excerpt)}</div></div>`
-          );
-        } else if (recentSteps.length > 0) {
-          const rows = recentSteps
-            .map((s) => `<div>• ${escapeHtml(String(s.summary || s.kind || ""))}</div>`)
-            .join("");
-          pieces.push(`<div class="ag-inline-fallback"><div class="ag-inline-fallback-meta">Recent activity</div>${rows}</div>`);
-        }
-        if (pieces.length > 0) {
-          bodyHost.innerHTML = pieces.join("");
-        }
-      }
-    }
+    const msg = panelActive
+      ? isZh
+        ? "已在右侧面板展开"
+        : "Opened in side pane"
+      : isZh
+        ? "已定位 · 点击右侧 + 打开 Codex Forge"
+        : "Focused · Open Codex Forge in side pane";
+    this.inlineHintText = msg;
+    const el = document.getElementById("ag-inline-hint");
+    if (el) el.textContent = msg;
+    if (this.inlineHintTimer !== null) window.clearTimeout(this.inlineHintTimer);
+    this.inlineHintTimer = window.setTimeout(() => {
+      this.inlineHintText = "";
+      const cur = document.getElementById("ag-inline-hint");
+      if (cur) cur.textContent = "";
+    }, 2400);
   }
 
   // ---------------------------------------------------------------------------
@@ -1786,6 +1805,7 @@ class CodexForgeApp {
         name: "forge_app_user_action",
         arguments: {
           run_id: this.run?.run_id || "",
+          ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
           action: "set_config",
           ...patch,
         },
@@ -2555,6 +2575,7 @@ class CodexForgeApp {
         name: "forge_app_user_action",
         arguments: {
           run_id: this.activeRunId,
+          ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
           action: decision === "allow" ? "approve_request" : "deny_request",
           approval_id: approvalId,
         },
@@ -2598,7 +2619,12 @@ class CodexForgeApp {
     const nowServer = Date.now() + this.serverOffsetMs;
     const elapsed = r.turn_started_at_ms && isRunning ? formatWorkedDuration(nowServer - r.turn_started_at_ms) : "";
 
-    const sig = `${r.run_id}|${r.title}|${r.status}|${r.active_focus}|${this.settingsOpen ? 1 : 0}|${this.sessionsMenuOpen ? 1 : 0}|${count}|${isZh ? "zh" : "en"}`;
+    const wsMode = String(r.workspace_mode || "inherit");
+    const wsBadge =
+      wsMode === "share" || wsMode === "branch"
+        ? `<span class="ag-ws-badge" title="${escapeHtml(r.workspace_branch ? `${wsMode}: ${r.workspace_branch} (${r.cwd})` : `${wsMode}: ${r.cwd}`)}">${escapeHtml(wsMode)}</span>`
+        : "";
+    const sig = `${r.run_id}|${r.title}|${r.status}|${r.active_focus}|${wsMode}|${this.settingsOpen ? 1 : 0}|${this.sessionsMenuOpen ? 1 : 0}|${count}|${isZh ? "zh" : "en"}`;
     if (hdr.dataset.sig === sig) return;
     hdr.dataset.sig = sig;
 
@@ -2606,6 +2632,7 @@ class CodexForgeApp {
       <div class="ag-header-left">
         <button type="button" class="ag-session-trigger ${this.sessionsMenuOpen ? "is-open" : ""}" id="ag-sessions-trigger" aria-expanded="${this.sessionsMenuOpen}" title="${escapeHtml(r.title)}">
           <span class="ag-title">${escapeHtml(r.title)}</span>
+          ${wsBadge}
           <span class="ag-session-trigger-chev">${icons.chevronDown(14)}</span>
         </button>
         ${
@@ -3684,7 +3711,12 @@ class CodexForgeApp {
       try {
         const res = await this.app.callServerTool({
           name: "forge_app_user_action",
-          arguments: { run_id: this.run.run_id, action: "steer", message: text },
+          arguments: {
+            run_id: this.run.run_id,
+            ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
+            action: "steer",
+            message: text,
+          },
         });
         const sc = extractStructured(res);
         this.showToast(sc?.ok ? "Steer injected" : sc?.error || "Steer failed");
@@ -3707,6 +3739,7 @@ class CodexForgeApp {
         name: "forge_app_user_action",
         arguments: {
           run_id: action === "new_chat" ? "" : this.run?.run_id || "",
+          ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
           action,
           message: text,
           ...(chosenCwd ? { cwd: chosenCwd } : {}),
@@ -3736,7 +3769,12 @@ class CodexForgeApp {
     try {
       const res = await this.app.callServerTool({
         name: "forge_app_user_action",
-        arguments: { run_id: this.run.run_id, action: "interrupt", message: "User clicked stop" },
+        arguments: {
+          run_id: this.run.run_id,
+          ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
+          action: "interrupt",
+          message: "User clicked stop",
+        },
       });
       const sc = extractStructured(res);
       this.showToast(sc?.ok ? "Interrupted" : sc?.error || "Stop failed");

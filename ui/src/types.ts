@@ -113,9 +113,18 @@ export interface CodexUsage {
 
 export interface RunMeta {
   run_id: string;
+  conversation_id?: string;
+  archived?: boolean;
+  archived_at?: string | null;
   mode?: "subagent" | "review_preset" | string;
   title: string;
   cwd: string;
+  workspace_mode?: "inherit" | "share" | "branch" | string;
+  workspace_backend?: string;
+  workspace_parent_cwd?: string;
+  workspace_root?: string;
+  workspace_branch?: string;
+  workspace_cleaned?: boolean;
   goal: string;
   target_score: number;
   sandbox: string;
@@ -140,6 +149,8 @@ export interface RunMeta {
 
 export interface RunSummary {
   run_id: string;
+  conversation_id?: string;
+  archived?: boolean;
   title: string;
   cwd: string;
   status: string;
@@ -224,6 +235,7 @@ export interface PluginSettings {
 export interface AppStatePayload {
   has_run: boolean;
   run: RunMeta | null;
+  conversation_id?: string;
   events: TraceEvent[];
   live_items: LiveItem[];
   pending_approvals?: PendingApproval[] | null;
@@ -236,6 +248,8 @@ export interface AppStatePayload {
   codex_defaults?: CodexDefaults | null;
   codex_usage?: CodexUsage | null;
   plugin_settings?: PluginSettings | null;
+  focused_run_id?: string | null;
+  focus_seq?: number | null;
   server_time_ms: number;
   view_mode?: "inline" | "panel";
 }

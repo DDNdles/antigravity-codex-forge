@@ -14,9 +14,10 @@ Use local `codex app-server --stdio` through the `codex-forge_forge` MCP App ser
 
 ## Tools (`codex-forge_forge`)
 
-- **`forge_invoke`**: Primary entrypoint. Launches Codex asynchronously in the background (<20ms) and returns `run_id` plus `wait_command`. Omit `run_id` to launch a fresh persistent Codex subagent; pass an existing `run_id` to send a follow-up message on the same `thread_id` (like `send_message`).
+- **`forge_invoke`**: Primary entrypoint. Launches Codex asynchronously in the background (<20ms) and returns `run_id` plus `wait_command`. Omit `run_id` to launch a fresh persistent Codex subagent; pass an existing `run_id` to send a follow-up message on the same `thread_id` (like `send_message`). Supports Antigravity-style `workspace` isolation: `"inherit"` (default), `"share"` (git worktree sharing parent repo storage), or `"branch"` (fully isolated clone on branch `codex-forge/<run_id>`).
 - **`forge_open_panel`**: Open or refresh the live `aux_pane` streaming side pane for `run_id`.
 - **`forge_steer`**: Send live mid-turn `steer` course corrections or `interrupt` to stop Codex immediately.
+- **`forge_workspace`**: Inspect (`status`), view net diff (`diff`), integrate edits back to the parent workspace (`apply`), or delete (`cleanup`) an isolated `share`/`branch` workspace.
 - **`forge_search_trace`** / **`forge_read_trace`**: Search or paginate persisted command outputs and unified file diffs on demand.
 
 ## Standard Subagent Workflow (Reactive Background Wakeup)
@@ -25,10 +26,10 @@ Use local `codex app-server --stdio` through the `codex-forge_forge` MCP App ser
    - Check the active `Codex Forge Subagent Trigger Policy` rule (and tool schema). In **`auto`** mode (`模型可自行触发`), you may delegate suitable coding tasks proactively; in **`manual`** mode (`必须用户命令触发`), **never** invoke Codex on your own — only invoke when the user explicitly commands or asks to use Codex, and pass `user_requested=true`.
 
 1. **Launch Codex asynchronously**:
-   - Call **`forge_invoke(prompt, cwd, title)`**. Omit `model`, `reasoning_effort`, `sandbox`, and `approval_policy` unless the user specifies overrides so the subagent inherits `~/.codex/config.toml` or live panel settings.
+   - Call **`forge_invoke(prompt, cwd, title, conversation_id)`**. Always pass your current `Conversation ID` from `<user_information>` as `conversation_id` so the Codex subagent is strictly scoped to this conversation (invisible/unopenable in other conversations and auto-archived when this conversation is archived). Omit `model`, `reasoning_effort`, `sandbox`, and `approval_policy` unless the user specifies overrides so the subagent inherits `~/.codex/config.toml` or live panel settings.
    - `forge_invoke` returns immediately with `run_id` and `wait_command` (no blocking).
 2. **Open live side pane & hand off wakeup to the host**:
-   - Call **`forge_open_panel(run_id=...)`** so the user can watch Codex's reasoning, shell commands, file edits, and streaming output live in the side pane.
+   - Call **`forge_open_panel(run_id=..., conversation_id=...)`** so the user can watch Codex's reasoning, shell commands, file edits, and streaming output live in the side pane.
    - In the same turn, call **`run_command(CommandLine=wait_command, WaitMsBeforeAsync=10000, toolSummary="Wait for Codex subagent")`** (leave `IsDaemon=false`).
    - If Codex finishes within 10s, `run_command` returns the Verification Receipt immediately. Otherwise it runs silently in the background — **end your turn (or do independent parallel work)** and wait for Antigravity to wake you up automatically with the complete Verification Receipt. **Never poll, sleep, or call wait tools in a loop.**
 3. **Continue on the same `thread_id` or steer mid-flight**:

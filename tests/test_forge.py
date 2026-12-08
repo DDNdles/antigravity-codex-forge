@@ -649,8 +649,9 @@ class CodexForgeTests(unittest.TestCase):
         self.assertIn(INLINE_URI, uris)
         inline_read = mcp.handle_message({"jsonrpc": "2.0", "id": 402, "method": "resources/read", "params": {"uri": INLINE_URI}})
         inline_text = inline_read["result"]["contents"][0]["text"]
-        self.assertLess(len(inline_text.encode("utf-8")), 40_000)
-        self.assertIn("ag-ico ag-chevron", inline_text)
+        self.assertLess(len(inline_text.encode("utf-8")), 22_000)
+        self.assertIn("ag-inline-head", inline_text)
+        self.assertNotIn("ag-inline-acc", inline_text)
 
         # lite=True skips heavy models/usage/projects metadata for instant inline expand
         lite_state = self.manager.get_app_state(run_id="", lite=True)
@@ -891,6 +892,198 @@ class CodexForgeTests(unittest.TestCase):
             }
         )
         self.assertFalse(auto_ok["result"].get("isError", False))
+
+    def test_isolated_workspaces_share_and_branch_lifecycle(self) -> None:
+        # Prepare a real git repo with an existing uncommitted parent edit
+        repo = Path(self.tmp.name) / "ws_repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, capture_output=True)
+        (repo / "base.txt").write_text("base v1\n", encoding="utf-8")
+        (repo / "dirty.txt").write_text("dirty v1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        # Uncommitted edit in parent repo
+        (repo / "dirty.txt").write_text("parent uncommitted edit\n", encoding="utf-8")
+
+        mcp = CodexForgeMcpServer(self.manager, ROOT / "ui" / "dist" / "app.html")
+
+        # 1. `share` workspace (git worktree sharing parent repo storage)
+        share_run = self.manager.create_run(title="Share Worker", cwd=str(repo), workspace="share")
+        self.assertEqual(share_run["workspace_mode"], "share")
+        self.assertEqual(share_run["workspace_backend"], "worktree")
+        share_dir = Path(share_run["cwd"])
+        self.assertTrue(share_dir.is_dir())
+        self.assertNotEqual(share_dir.resolve(), repo.resolve())
+        # Dirty parent state was mirrored into isolated worktree
+        self.assertEqual((share_dir / "dirty.txt").read_text(encoding="utf-8"), "parent uncommitted edit\n")
+
+        # Worker edits base.txt and adds new_file.txt inside isolated worktree
+        (share_dir / "base.txt").write_text("base v2 from share\n", encoding="utf-8")
+        (share_dir / "new_file.txt").write_text("hello from share\n", encoding="utf-8")
+        # Parent repo is untouched!
+        self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "base v1\n")
+        self.assertFalse((repo / "new_file.txt").exists())
+
+        # status & diff report ONLY worker's net delta (NOT parent's dirty.txt)
+        st_resp = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 501, "method": "tools/call", "params": {"name": "forge_workspace", "arguments": {"run_id": share_run["run_id"], "action": "status"}}}
+        )
+        changed_paths = {c["path"] for c in st_resp["result"]["structuredContent"]["changed_files"]}
+        self.assertEqual(changed_paths, {"base.txt", "new_file.txt"})
+
+        diff_resp = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 502, "method": "tools/call", "params": {"name": "forge_workspace", "arguments": {"run_id": share_run["run_id"], "action": "diff"}}}
+        )
+        self.assertIn("base v2 from share", diff_resp["result"]["structuredContent"]["diff"])
+
+        # apply integrates net edits into parent repo cleanly
+        apply_resp = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 503, "method": "tools/call", "params": {"name": "forge_workspace", "arguments": {"run_id": share_run["run_id"], "action": "apply"}}}
+        )
+        self.assertTrue(apply_resp["result"]["structuredContent"]["ok"])
+        self.assertEqual((repo / "base.txt").read_text(encoding="utf-8"), "base v2 from share\n")
+        self.assertEqual((repo / "new_file.txt").read_text(encoding="utf-8"), "hello from share\n")
+        self.assertEqual((repo / "dirty.txt").read_text(encoding="utf-8"), "parent uncommitted edit\n")
+
+        # cleanup removes the worktree cleanly
+        clean_resp = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 504, "method": "tools/call", "params": {"name": "forge_workspace", "arguments": {"run_id": share_run["run_id"], "action": "cleanup"}}}
+        )
+        self.assertTrue(clean_resp["result"]["structuredContent"]["cleaned"])
+        self.assertFalse(share_dir.exists())
+
+        # 2. `branch` workspace (standalone clone on dedicated branch codex-forge/<run_id>)
+        branch_run = self.manager.create_run(title="Branch Worker", cwd=str(repo), workspace="branch")
+        self.assertEqual(branch_run["workspace_mode"], "branch")
+        self.assertEqual(branch_run["workspace_backend"], "clone")
+        self.assertTrue(branch_run["workspace_branch"].startswith("codex-forge/"))
+        branch_dir = Path(branch_run["cwd"])
+        self.assertTrue((branch_dir / ".git").is_dir())
+        (branch_dir / "branch_only.txt").write_text("from branch\n", encoding="utf-8")
+        self.assertFalse((repo / "branch_only.txt").exists())
+        self.manager.manage_workspace(branch_run["run_id"], "apply")
+        self.assertEqual((repo / "branch_only.txt").read_text(encoding="utf-8"), "from branch\n")
+        self.manager.manage_workspace(branch_run["run_id"], "cleanup")
+        self.assertFalse(branch_dir.exists())
+
+    def test_focus_run_wakes_panel_and_sets_default_resolution(self) -> None:
+        r1 = self.manager.create_run(title="First Run", cwd=str(self.work_dir))
+        r2 = self.manager.create_run(title="Second Run", cwd=str(self.work_dir))
+        mcp = CodexForgeMcpServer(self.manager, ROOT / "ui" / "dist" / "app.html")
+
+        # Panel polls on r2 (marks panel active)
+        snap0 = self.manager.get_app_state(run_id=r2["run_id"], since_seq=0, lite=False)
+        seq0 = snap0["focus_seq"]
+
+        # Clicking inline card for r1 calls focus_run
+        focus_resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 601,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_app_user_action",
+                    "arguments": {"action": "focus_run", "run_id": r1["run_id"]},
+                },
+            }
+        )
+        sc = focus_resp["result"]["structuredContent"]
+        self.assertTrue(sc["ok"])
+        self.assertTrue(sc["panel_active"])
+        self.assertGreater(sc["focus_seq"], seq0)
+
+        # Empty resolve_run_id now resolves directly to focused r1
+        self.assertEqual(self.manager.resolve_run_id(""), r1["run_id"])
+        snap1 = self.manager.get_app_state(run_id=r2["run_id"], since_seq=0, lite=False)
+        self.assertEqual(snap1["focused_run_id"], r1["run_id"])
+        self.assertEqual(snap1["focus_seq"], sc["focus_seq"])
+
+    def test_conversation_isolation_and_parent_archive_sync(self) -> None:
+        from server.conversation_sync import stamp_run_conversation_id
+
+        archived_map: dict[str, bool] = {"conv-A": False, "conv-B": False, "conv-C": False}
+        self.manager.set_archive_query_fn(lambda cid: archived_map.get(cid))
+
+        mcp = CodexForgeMcpServer(self.manager, ROOT / "ui" / "dist" / "app.html")
+        r_a1 = self.manager.create_run(title="Conv A Run 1", cwd=str(self.work_dir), conversation_id="conv-A")
+        r_a2 = self.manager.create_run(title="Conv A Run 2", cwd=str(self.work_dir), conversation_id="conv-A")
+        r_b1 = self.manager.create_run(title="Conv B Run 1", cwd=str(self.work_dir), conversation_id="conv-B")
+
+        # 1. Conv A panel sees ONLY Conv A runs; Conv B sees ONLY Conv B runs
+        open_a = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 701, "method": "tools/call", "params": {"name": "forge_open_panel", "arguments": {"conversation_id": "conv-A"}}}
+        )
+        runs_a = {x["run_id"] for x in open_a["result"]["structuredContent"]["runs"]}
+        self.assertEqual(runs_a, {r_a1["run_id"], r_a2["run_id"]})
+
+        open_b = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 702, "method": "tools/call", "params": {"name": "forge_open_panel", "arguments": {"conversation_id": "conv-B"}}}
+        )
+        runs_b = {x["run_id"] for x in open_b["result"]["structuredContent"]["runs"]}
+        self.assertEqual(runs_b, {r_b1["run_id"]})
+
+        # 2. Unbound fresh panel (`forge_open_panel({})`) leaks ZERO runs from Conv A or Conv B
+        open_empty = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 703, "method": "tools/call", "params": {"name": "forge_open_panel", "arguments": {}}}
+        )
+        sc_empty = open_empty["result"]["structuredContent"]
+        self.assertFalse(sc_empty["has_run"])
+        self.assertEqual(sc_empty["runs"], [])
+        self.assertTrue(sc_empty["conversation_id"].startswith("panel-"))
+
+        # 3. Cross-conversation access is strictly blocked (open_panel, focus_run, invoke, search_trace)
+        for req_id, tool_name, tool_args in [
+            (704, "forge_open_panel", {"run_id": r_a1["run_id"], "conversation_id": "conv-B"}),
+            (705, "forge_app_user_action", {"action": "focus_run", "run_id": r_a1["run_id"], "conversation_id": "conv-B"}),
+            (706, "forge_invoke", {"run_id": r_a1["run_id"], "prompt": "hijack", "conversation_id": "conv-B"}),
+            (707, "forge_search_trace", {"run_id": r_a1["run_id"], "conversation_id": "conv-B"}),
+            (708, "forge_open_panel", {"run_id": r_a1["run_id"], "conversation_id": sc_empty["conversation_id"]}),
+        ]:
+            resp = mcp.handle_message(
+                {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": tool_args}}
+            )
+            self.assertTrue(resp["result"].get("isError"), f"{tool_name} should block cross-conversation access")
+
+        # 4. Per-conversation focus_run does not leak across conversations
+        mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 709, "method": "tools/call", "params": {"name": "forge_app_user_action", "arguments": {"action": "focus_run", "run_id": r_a1["run_id"], "conversation_id": "conv-A"}}}
+        )
+        st_a = self.manager.get_app_state(run_id=r_a2["run_id"], conversation_id="conv-A")
+        st_b = self.manager.get_app_state(run_id=r_b1["run_id"], conversation_id="conv-B")
+        self.assertEqual(st_a["focused_run_id"], r_a1["run_id"])
+        self.assertEqual(st_b["focused_run_id"], "")
+
+        # 5. Parent conversation archived -> bound Codex runs auto-archive & cannot be opened; Conv B unaffected
+        archived_map["conv-A"] = True
+        changed = self.manager.sync_archive_states(force=True)
+        self.assertTrue(changed.get(r_a1["run_id"]))
+        self.assertTrue(changed.get(r_a2["run_id"]))
+        self.assertNotIn(r_b1["run_id"], changed)
+
+        # Conv A panel now sees 0 active runs; opening r_a1 is blocked as archived
+        open_a_arch = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 710, "method": "tools/call", "params": {"name": "forge_open_panel", "arguments": {"conversation_id": "conv-A"}}}
+        )
+        self.assertFalse(open_a_arch["result"]["structuredContent"]["has_run"])
+        self.assertEqual(open_a_arch["result"]["structuredContent"]["runs"], [])
+        blocked_arch = mcp.handle_message(
+            {"jsonrpc": "2.0", "id": 711, "method": "tools/call", "params": {"name": "forge_open_panel", "arguments": {"run_id": r_a1["run_id"], "conversation_id": "conv-A"}}}
+        )
+        self.assertTrue(blocked_arch["result"].get("isError"))
+
+        # Unarchiving parent conversation restores the Codex runs automatically
+        archived_map["conv-A"] = False
+        restored = self.manager.sync_archive_states(force=True)
+        self.assertIs(restored.get(r_a1["run_id"]), False)
+        self.assertFalse(self.manager.get_run(r_a1["run_id"])["archived"])
+
+        # 6. External disk stamp (like wait_run.py) is picked up via TraceStore mtime cache
+        r_unstamped = self.manager.create_run(title="Unstamped", cwd=str(self.work_dir))
+        self.assertEqual(self.manager.get_run(r_unstamped["run_id"])["conversation_id"], "")
+        self.assertTrue(stamp_run_conversation_id(self.data_dir, r_unstamped["run_id"], "conv-C"))
+        self.assertEqual(self.manager.get_run(r_unstamped["run_id"])["conversation_id"], "conv-C")
 
 
 if __name__ == "__main__":

@@ -131,7 +131,20 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     text = json.dumps(data, ensure_ascii=False, indent=2)
     with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
-    os.replace(tmp, path)
+    last_exc: Optional[OSError] = None
+    for attempt in range(8):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(0.015 * (attempt + 1))
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    if last_exc is not None:
+        raise last_exc
 
 
 class TraceStore:
@@ -145,6 +158,7 @@ class TraceStore:
         self._lock = threading.RLock()
         self._change_cond = threading.Condition(self._lock)
         self._meta_cache: dict[str, dict[str, Any]] = {}
+        self._meta_file_sig: dict[str, tuple[int, int]] = {}
         self._seq_cache: dict[str, int] = {}
         self._events_cache: dict[str, list[dict[str, Any]]] = {}
         self._events_file_sig: dict[str, tuple[int, int]] = {}
@@ -153,6 +167,7 @@ class TraceStore:
         self._live_order: dict[str, list[str]] = {}
         self._stream_seq: dict[str, int] = {}
         self._global_seq: int = 0
+        self._focus_seq: int = 0
         self._settings_cache: Optional[dict[str, Any]] = None
 
     # ------------------------------------------------------------------
@@ -230,22 +245,34 @@ class TraceStore:
         with self._lock:
             meta["updated_at"] = iso_now()
             meta["updated_at_ms"] = now_ms()
+            mp = self.meta_path(run_id)
+            _atomic_write_json(mp, meta)
             self._meta_cache[run_id] = meta
-            _atomic_write_json(self.meta_path(run_id), meta)
+            try:
+                st = mp.stat()
+                self._meta_file_sig[run_id] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
             self._bump_locked(run_id)
             return json.loads(json.dumps(meta))
 
     def _load_meta_ref_locked(self, run_id: str) -> Optional[dict[str, Any]]:
-        """Internal read-only cached meta lookup without JSON deep copy."""
-        cached = self._meta_cache.get(run_id)
-        if cached is not None:
-            return cached
+        """Internal read-only cached meta lookup validated by file (mtime_ns, size)."""
         mp = self.meta_path(run_id)
-        if not mp.is_file():
+        try:
+            st = mp.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self._meta_cache.pop(run_id, None)
+            self._meta_file_sig.pop(run_id, None)
             return None
+        cached = self._meta_cache.get(run_id)
+        if cached is not None and self._meta_file_sig.get(run_id) == sig:
+            return cached
         with open(mp, "r", encoding="utf-8") as fh:
             meta = json.load(fh)
         self._meta_cache[run_id] = meta
+        self._meta_file_sig[run_id] = sig
         return meta
 
     def has_run(self, run_id: str) -> bool:
@@ -274,43 +301,61 @@ class TraceStore:
             mutator(meta)
             return self.save_meta(meta)
 
-    def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_runs(
+        self,
+        limit: int = 50,
+        *,
+        conversation_id: Optional[str] = None,
+        include_archived: bool = False,
+    ) -> list[dict[str, Any]]:
         runs: list[dict[str, Any]] = []
         if not self.runs_dir.is_dir():
             return runs
+        filter_cid = conversation_id.strip() if isinstance(conversation_id, str) else None
         with self._lock:
             for entry in self.runs_dir.iterdir():
                 if not entry.is_dir():
                     continue
                 try:
                     meta = self._load_meta_ref_locked(entry.name)
-                    if meta:
-                        stages = meta.get("stages") or []
-                        passed_count = sum(
-                            1 for s in stages if s.get("status") in ("passed", "user_approved")
-                        )
-                        best_scores = [
-                            s.get("best_score") for s in stages if s.get("best_score") is not None
-                        ]
-                        runs.append(
-                            {
-                                "run_id": meta["run_id"],
-                                "title": meta.get("title", ""),
-                                "cwd": meta.get("cwd", ""),
-                                "status": meta.get("status", "created"),
-                                "active_stage_id": meta.get("active_stage_id"),
-                                "active_round": meta.get("active_round", 0),
-                                "active_focus": meta.get("active_focus", ""),
-                                "target_score": meta.get("target_score", 9.5),
-                                "stages_total": len(stages),
-                                "stages_done": passed_count,
-                                "latest_score": best_scores[-1] if best_scores else None,
-                                "thread_id": meta.get("thread_id"),
-                                "created_at": meta.get("created_at"),
-                                "updated_at": meta.get("updated_at"),
-                                "updated_at_ms": meta.get("updated_at_ms", 0),
-                            }
-                        )
+                    if not meta:
+                        continue
+                    is_arch = bool(meta.get("archived", False))
+                    if is_arch and not include_archived:
+                        continue
+                    meta_cid = str(meta.get("conversation_id") or "").strip()
+                    if filter_cid is not None:
+                        if meta_cid != filter_cid:
+                            continue
+                    stages = meta.get("stages") or []
+                    passed_count = sum(
+                        1 for s in stages if s.get("status") in ("passed", "user_approved")
+                    )
+                    best_scores = [
+                        s.get("best_score") for s in stages if s.get("best_score") is not None
+                    ]
+                    runs.append(
+                        {
+                            "run_id": meta["run_id"],
+                            "conversation_id": meta_cid,
+                            "archived": is_arch,
+                            "title": meta.get("title", ""),
+                            "cwd": meta.get("cwd", ""),
+                            "workspace_mode": meta.get("workspace_mode", "inherit"),
+                            "status": meta.get("status", "created"),
+                            "active_stage_id": meta.get("active_stage_id"),
+                            "active_round": meta.get("active_round", 0),
+                            "active_focus": meta.get("active_focus", ""),
+                            "target_score": meta.get("target_score", 9.5),
+                            "stages_total": len(stages),
+                            "stages_done": passed_count,
+                            "latest_score": best_scores[-1] if best_scores else None,
+                            "thread_id": meta.get("thread_id"),
+                            "created_at": meta.get("created_at"),
+                            "updated_at": meta.get("updated_at"),
+                            "updated_at_ms": meta.get("updated_at_ms", 0),
+                        }
+                    )
                 except Exception:
                     continue
         runs.sort(key=lambda r: r.get("updated_at_ms") or 0, reverse=True)
@@ -579,6 +624,13 @@ class TraceStore:
         with self._lock:
             self._bump_locked(run_id)
 
+    def notify_focus_change(self) -> int:
+        with self._change_cond:
+            self._focus_seq += 1
+            self._global_seq += 1
+            self._change_cond.notify_all()
+            return self._focus_seq
+
     def wait_for_change(
         self,
         run_id: Optional[str],
@@ -587,15 +639,16 @@ class TraceStore:
         since_stream_seq: int = 0,
         wait_ms: int = 0,
     ) -> None:
-        """Block up to wait_ms until run_id (or any run if None) has a newer seq/stream_seq."""
+        """Block up to wait_ms until run_id (or any run if None) has a newer seq/stream_seq or focus change."""
         clamped_ms = max(0, min(int(wait_ms or 0), 2500))
         if clamped_ms <= 0:
             return
         deadline = time.monotonic() + (clamped_ms / 1000.0)
         with self._change_cond:
+            start_focus = self._focus_seq
             if not run_id:
                 start_global = self._global_seq
-                while self._global_seq == start_global:
+                while self._global_seq == start_global and self._focus_seq == start_focus:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
@@ -605,7 +658,7 @@ class TraceStore:
             while True:
                 cur_seq = self._current_seq_locked(run_id)
                 cur_stream = self._stream_seq.get(run_id, 0)
-                if cur_seq > since_seq or cur_stream != since_stream_seq:
+                if cur_seq > since_seq or cur_stream != since_stream_seq or self._focus_seq != start_focus:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

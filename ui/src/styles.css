@@ -2852,6 +2852,32 @@ html.dark .ag-composer:focus-within .ag-composer-card {
   background: transparent;
 }
 
+.ag-inline-row-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.ag-inline-hint {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--ag-primary);
+  white-space: nowrap;
+}
+
+.ag-ws-badge {
+  flex-shrink: 0;
+  font-family: var(--ag-font-mono);
+  font-size: 10.5px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: var(--ag-radius-pill);
+  border: var(--ag-hairline) solid var(--ag-border);
+  background: var(--ag-muted);
+  color: var(--ag-muted-fg);
+}
+
 .ag-inline-head {
   display: inline-flex;
   align-items: center;

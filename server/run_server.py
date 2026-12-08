@@ -83,6 +83,10 @@ def _format_receipt_markdown(res: dict[str, Any]) -> str:
             f"[Codex Subagent · LAUNCHED] run_id={res['run_id']} stage={res['stage_id']} round={res['round']}",
             f"thread_id: {res.get('thread_id') or '-'} | elapsed: {res.get('elapsed_sec', 0)}s | focus: {res.get('active_focus', '')}",
         ]
+        ws_mode = str(res.get("workspace_mode") or "inherit")
+        if ws_mode != "inherit":
+            branch_part = f" | branch: {res['workspace_branch']}" if res.get("workspace_branch") else ""
+            lines.append(f"workspace: {ws_mode} ({res.get('workspace_cwd', '')}){branch_part}")
         if res.get("wait_command"):
             lines.append(f"wait_command: {res['wait_command']}")
         recent = res.get("recent_steps") or []
@@ -213,6 +217,21 @@ class CodexForgeMcpServer:
                             "type": "string",
                             "description": "Absolute workspace directory for a new Codex subagent (defaults to current working directory).",
                         },
+                        "conversation_id": {
+                            "type": "string",
+                            "description": "Current Antigravity Conversation ID from <user_information> so this Codex subagent is strictly scoped to (and archived with) this conversation.",
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "enum": ["inherit", "share", "branch"],
+                            "default": "inherit",
+                            "description": (
+                                "Workspace isolation mode (matches Antigravity native subagents): "
+                                "'inherit' (default, parent workspace), "
+                                "'share' (isolated git worktree sharing parent repo storage), or "
+                                "'branch' (fully isolated git clone on branch codex-forge/<run_id>)."
+                            ),
+                        },
                         "model": {"type": "string", "description": "Optional registered Codex model override."},
                         "reasoning_effort": {
                             "type": "string",
@@ -247,6 +266,16 @@ class CodexForgeMcpServer:
                     "properties": {
                         "title": {"type": "string", "description": "Short task or subagent title."},
                         "cwd": {"type": "string", "description": "Absolute workspace directory for Codex execution."},
+                        "conversation_id": {
+                            "type": "string",
+                            "description": "Current Antigravity Conversation ID so this run is strictly scoped to (and archived with) this conversation.",
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "enum": ["inherit", "share", "branch"],
+                            "default": "inherit",
+                            "description": "Workspace isolation mode: 'inherit' (default), 'share' (git worktree), or 'branch' (isolated git clone).",
+                        },
                         "user_requested": user_req_prop,
                         "goal": {"type": "string", "description": "Optional task specification or acceptance goal.", "default": ""},
                         "mode": {
@@ -315,8 +344,12 @@ class CodexForgeMcpServer:
                     "properties": {
                         "run_id": {
                             "type": "string",
-                            "description": "Optional run_id to focus; omit to display the latest active run.",
-                        }
+                            "description": "Optional run_id to focus; omit to display the latest active run in the current conversation.",
+                        },
+                        "conversation_id": {
+                            "type": "string",
+                            "description": "Current Antigravity Conversation ID from <user_information> to scope the panel strictly to this conversation.",
+                        },
                     },
                 },
                 "_meta": PANEL_UI_META,
@@ -336,6 +369,7 @@ class CodexForgeMcpServer:
                         "run_id": {"type": "string"},
                         "stage_id": {"type": "string", "description": "Optional target stage ID (defaults to active stage, e.g. stage-1)."},
                         "prompt": {"type": "string", "description": "Prompt or follow-up instruction for Codex."},
+                        "conversation_id": {"type": "string", "description": "Current Antigravity Conversation ID."},
                         "user_requested": user_req_prop,
                         "model": {"type": "string", "description": "Optional model override for this turn."},
                         "reasoning_effort": {
@@ -446,6 +480,28 @@ class CodexForgeMcpServer:
                     "required": ["run_id"],
                 },
             },
+            {
+                "name": "forge_workspace",
+                "title": "Inspect, Diff, Apply, or Clean Up Isolated Workspace",
+                "description": (
+                    "Manage an isolated Codex subagent workspace created with `workspace='share'` or `workspace='branch'`. "
+                    "Use `status` to list changed files, `diff` to inspect net unified diff, `apply` to integrate edits "
+                    "back into the parent workspace, and `cleanup` to delete the isolated worktree/clone when done."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "run_id": {"type": "string"},
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "diff", "apply", "cleanup"],
+                            "default": "status",
+                        },
+                        "max_chars": {"type": "integer", "default": 64000},
+                    },
+                    "required": ["run_id"],
+                },
+            },
             # --- App-Only Tools (hidden from Gemini, 0 model context tokens) ---
             {
                 "name": "forge_app_state",
@@ -455,6 +511,7 @@ class CodexForgeMcpServer:
                     "type": "object",
                     "properties": {
                         "run_id": {"type": "string", "default": ""},
+                        "conversation_id": {"type": "string", "default": ""},
                         "since_seq": {"type": "integer", "default": 0},
                         "since_stream_seq": {"type": "integer", "default": 0},
                         "wait_ms": {"type": "integer", "default": 0},
@@ -504,6 +561,7 @@ class CodexForgeMcpServer:
                     "type": "object",
                     "properties": {
                         "run_id": {"type": "string", "default": ""},
+                        "conversation_id": {"type": "string", "default": ""},
                         "action": {
                             "type": "string",
                             "enum": [
@@ -514,6 +572,7 @@ class CodexForgeMcpServer:
                                 "new_chat",
                                 "set_config",
                                 "set_plugin_settings",
+                                "focus_run",
                                 "refresh_models",
                                 "refresh_usage",
                                 "approve_request",
@@ -632,7 +691,8 @@ class CodexForgeMcpServer:
                 args = params.get("arguments") or {}
                 if not isinstance(args, dict):
                     args = {}
-                result = self._call_tool(name, args)
+                meta_ctx = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+                result = self._call_tool(name, args, meta_ctx=meta_ctx)
                 return self._ok(req_id, result)
 
             return self._err(req_id, -32601, f"Method not found: {method}")
@@ -683,7 +743,22 @@ class CodexForgeMcpServer:
             return text
         return self._load_ui_html()
 
-    def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _extract_conversation_id(args: dict[str, Any], meta_ctx: Optional[dict[str, Any]] = None) -> str:
+        for val in (
+            args.get("conversation_id"),
+            args.get("conversationId"),
+            (meta_ctx or {}).get("conversationId"),
+            (meta_ctx or {}).get("conversation_id"),
+            (meta_ctx or {}).get("com.google.antigravity/conversationId"),
+        ):
+            s = str(val or "").strip()
+            if s:
+                return s
+        return ""
+
+    def _call_tool(self, name: str, args: dict[str, Any], meta_ctx: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        cid = self._extract_conversation_id(args, meta_ctx)
         if name == "forge_invoke":
             if not bool(args.get("user_requested")):
                 blocked = self._manual_mode_block_response(name)
@@ -694,6 +769,8 @@ class CodexForgeMcpServer:
                 run_id=str(args.get("run_id") or ""),
                 title=str(args.get("title") or ""),
                 cwd=str(args.get("cwd") or ""),
+                workspace=args.get("workspace"),
+                conversation_id=cid,
                 model=args.get("model"),
                 reasoning_effort=args.get("reasoning_effort"),
                 sandbox=args.get("sandbox"),
@@ -708,6 +785,7 @@ class CodexForgeMcpServer:
                     "view_mode": "inline",
                     "tool": "forge_invoke",
                     "run_id": rid,
+                    "conversation_id": str((meta or {}).get("conversation_id") or cid),
                     "stage_id": str(res.get("stage_id") or "stage-1"),
                     "round": int(res.get("round") or 0),
                     "prompt_summary": _summarize_prompt_line(str(args.get("prompt") or "")),
@@ -727,6 +805,8 @@ class CodexForgeMcpServer:
                 goal=str(args.get("goal") or ""),
                 stages=list(args.get("stages") or []),
                 mode=args.get("mode"),
+                workspace=args.get("workspace"),
+                conversation_id=cid,
                 target_score=float(args.get("target_score", 9.5)),
                 sandbox=args.get("sandbox"),
                 approval_policy=args.get("approval_policy"),
@@ -756,13 +836,23 @@ class CodexForgeMcpServer:
                     "view_mode": "inline",
                     "tool": "forge_create_run",
                     "run_id": meta["run_id"],
+                    "conversation_id": str(meta.get("conversation_id") or cid),
                     "run": meta,
                 },
             }
 
         if name == "forge_open_panel":
             req_run_id = str(args.get("run_id") or "").strip()
-            state = self.manager.get_app_state(run_id=req_run_id, since_seq=0, include_runs=True)
+            if req_run_id:
+                self.manager._assert_run_accessible(req_run_id, conversation_id=cid, allow_archived=False)
+                self.manager.focus_run(req_run_id, conversation_id=cid)
+            state = self.manager.get_app_state(
+                run_id=req_run_id,
+                since_seq=0,
+                include_runs=True,
+                conversation_id=cid,
+                strict_panel_scope=(not req_run_id and not cid),
+            )
             run_meta = state.get("run")
             if run_meta:
                 text = (
@@ -786,6 +876,7 @@ class CodexForgeMcpServer:
                 blocked = self._manual_mode_block_response(name)
                 if blocked is not None:
                     return blocked
+            self.manager._assert_run_accessible(str(args["run_id"]), conversation_id=cid, allow_archived=False)
             res = self.manager.run_stage(
                 run_id=str(args["run_id"]),
                 stage_id=str(args.get("stage_id") or ""),
@@ -802,6 +893,7 @@ class CodexForgeMcpServer:
                     "view_mode": "inline",
                     "tool": "forge_run_stage",
                     "run_id": str(args["run_id"]),
+                    "conversation_id": str((meta or {}).get("conversation_id") or cid),
                     "stage_id": str(res.get("stage_id") or args.get("stage_id") or "stage-1"),
                     "round": int(res.get("round") or 0),
                     "prompt_summary": _summarize_prompt_line(str(args.get("prompt") or "")),
@@ -829,6 +921,7 @@ class CodexForgeMcpServer:
             }
 
         if name == "forge_search_trace":
+            self.manager._assert_run_accessible(str(args["run_id"]), conversation_id=cid, allow_archived=True)
             res = self.manager.store.search_trace(
                 run_id=str(args["run_id"]),
                 stage_id=args.get("stage_id"),
@@ -843,6 +936,7 @@ class CodexForgeMcpServer:
             }
 
         if name == "forge_read_trace":
+            self.manager._assert_run_accessible(str(args["run_id"]), conversation_id=cid, allow_archived=True)
             res = self.manager.store.read_trace(
                 run_id=str(args["run_id"]),
                 event_id=args.get("event_id"),
@@ -898,6 +992,7 @@ class CodexForgeMcpServer:
             }
 
         if name == "forge_steer":
+            self.manager._assert_run_accessible(str(args["run_id"]), conversation_id=cid, allow_archived=False)
             res = self.manager.steer(
                 run_id=str(args["run_id"]),
                 action=str(args.get("action") or "steer"),
@@ -906,6 +1001,18 @@ class CodexForgeMcpServer:
             )
             return {
                 "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                "structuredContent": res,
+            }
+
+        if name == "forge_workspace":
+            res = self.manager.manage_workspace(
+                run_id=str(args["run_id"]),
+                action=str(args.get("action") or "status"),
+                max_chars=int(args.get("max_chars") or 64000),
+                conversation_id=cid,
+            )
+            return {
+                "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}],
                 "structuredContent": res,
             }
 
@@ -918,6 +1025,7 @@ class CodexForgeMcpServer:
                 since_stream_seq=int(args.get("since_stream_seq") or 0),
                 wait_ms=int(args.get("wait_ms") or 0),
                 lite=bool(args.get("lite", False)),
+                conversation_id=cid,
             )
             return {
                 "content": [{"type": "text", "text": "ok"}],
@@ -958,6 +1066,7 @@ class CodexForgeMcpServer:
                     run_id=str(args.get("run_id") or ""),
                     message=str(args.get("message") or ""),
                     cwd=str(args.get("cwd") or ""),
+                    conversation_id=cid,
                     force_new=(act == "new_chat"),
                     model=args.get("model"),
                     reasoning_effort=args.get("reasoning_effort"),
@@ -965,8 +1074,11 @@ class CodexForgeMcpServer:
                     approval_policy=args.get("approval_policy"),
                 )
             elif act == "set_config":
+                rid_cfg = str(args.get("run_id") or "")
+                if rid_cfg:
+                    self.manager._assert_run_accessible(rid_cfg, conversation_id=cid, allow_archived=False)
                 res = self.manager.update_run_config(
-                    run_id=str(args.get("run_id") or ""),
+                    run_id=rid_cfg,
                     model=args.get("model"),
                     reasoning_effort=args.get("reasoning_effort"),
                     sandbox=args.get("sandbox"),
@@ -976,6 +1088,8 @@ class CodexForgeMcpServer:
                 res = self.manager.update_plugin_settings(
                     subagent_trigger_mode=args.get("subagent_trigger_mode"),
                 )
+            elif act == "focus_run":
+                res = self.manager.focus_run(str(args.get("run_id") or ""), conversation_id=cid)
             elif act in ("approve_request", "deny_request"):
                 res = self.manager.resolve_approval(
                     approval_id=str(args.get("approval_id") or ""),
