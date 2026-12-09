@@ -27,6 +27,7 @@ _PROJECTS_CACHE_VAL: list[dict[str, str]] = []
 from .app_server_client import CodexAppServerClient, normalize_sandbox_mode
 from .trace_store import (
     TraceStore,
+    clean_command_display,
     count_diff_stats,
     iso_now,
     now_ms,
@@ -35,6 +36,7 @@ from .trace_store import (
 )
 from .wait_run import build_wait_command
 from .conversation_sync import (
+    build_parent_steps_context,
     is_real_conversation_id,
     query_conversation_archived,
     sync_runs_archive_on_disk,
@@ -57,7 +59,7 @@ def _basename(path_str: str) -> str:
 
 
 def _short_cmd(cmd: str, max_len: int = 44) -> str:
-    compact = " ".join((cmd or "").strip().split())
+    compact = clean_command_display(cmd)
     if len(compact) <= max_len:
         return compact
     return compact[: max_len - 1] + "…"
@@ -701,15 +703,15 @@ class RunManager:
         scope_line = (
             "- Always pass your current `Conversation ID` (from `<user_information>`) as `conversation_id` when calling "
             "`forge_invoke`, `forge_create_run`, or `forge_open_panel` so each Codex session is strictly bound to and archived with its parent conversation.\n"
-            "- **Efficiency & scope discipline**: Avoid `xhigh`/`max` reasoning unless explicitly requested (prefer `medium` for scaffolding/UI/docs and `high` for core logic/debugging). "
-            "Always set an explicit test cap in prompts (for scaffolding/foundation tasks, skip tests or cap at 3–8 smoke tests — no exhaustive test matrices), "
-            "instruct Codex to batch read-only commands to minimize LLM round-trips, and use explicit `HARD STOP` boundaries instead of soft hints when deferring installs, builds, or tests to a later step.\n"
+            "- **Gemini plans & researches → Codex executes fast**: Do codebase research, intent alignment, and exact architecture specs in Gemini first, then brief Codex with concrete file paths/contracts (and optional `parent_steps=\"0-N\"` or `\"recent\"` to hand off parent steps directly) so Codex never wastes 20+ commands re-exploring files or running `web_search` on local codebases.\n"
+            "- **Native step inspection (`step x~xxx`)**: Every Codex run writes a compact 1-line-per-step `transcript.jsonl` (Line `N` = `step N`). Inspect any step range directly with `read_file(Path=transcript_path, StartLine=X, EndLine=Y)` (and `events.jsonl` line `N` only when `truncated_fields` is present) — identical to Antigravity native subagents.\n"
+            "- **Efficiency, minimalism & scope discipline**: Prefer `reasoning_effort=\"medium\"` for scaffolding, UI/CSS, docs, packaging, and routine edits; reserve `high` for core architecture or hard debugging (never `xhigh`/`max` unless requested). Build ONLY what the user asked for (YAGNI — no unrequested settings pages, slash commands, or defensive fallback layers), cap tests explicitly (≤3–8 focused smoke tests for scaffolding/foundation), batch read-only commands, and use explicit `HARD STOP` boundaries.\n"
         )
         if mode == "manual":
             return (
                 "# Codex Forge Subagent Trigger Policy\n\n"
                 "- **Current mode**: `manual` (必须用户命令触发 / User command only).\n"
-                "- **DO NOT** proactively invoke `codex-forge` (`forge_invoke`, `forge_create_run`, `forge_run_stage`) on your own.\n"
+                "- **DO NOT** proactively invoke `codex-forge` (`forge_invoke`, `forge_create_run`) on your own.\n"
                 "- Only invoke the Codex subagent when the user explicitly commands or asks to use Codex in this conversation, "
                 "and pass `user_requested: true` on the tool call.\n"
                 + scope_line
@@ -1364,19 +1366,21 @@ class RunManager:
         prompt: str,
         *,
         run_id: str = "",
+        stage_id: str = "",
         title: str = "",
         cwd: str = "",
         workspace: Optional[str] = None,
         conversation_id: str = "",
+        parent_steps: str = "",
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         sandbox: Optional[str] = None,
         approval_policy: Optional[str] = None,
         wait_sec: float = 0.0,
     ) -> dict[str, Any]:
-        """Default Antigravity native subagent entrypoint:
+        """Unified Antigravity native subagent entrypoint:
         - Without `run_id`: spawns a fresh persistent Codex subagent (`mode='subagent'`) and runs `prompt`.
-        - With `run_id`: sends a follow-up turn to that existing subagent's persistent `thread_id`.
+        - With `run_id`: sends a follow-up turn (or named `stage_id` dispatch) on that subagent's persistent `thread_id`.
         """
         text = (prompt or "").strip()
         if not text:
@@ -1414,11 +1418,15 @@ class RunManager:
                 approval_policy=approval_policy,
             )
 
-        stage_id = meta.get("active_stage_id") or meta["stages"][0]["stage_id"]
+        # Auto-focus so an open side pane immediately tracks the newly dispatched subagent
+        self.focus_run(resolved, conversation_id=conversation_id or str(meta.get("conversation_id") or ""))
+
+        target_stage = (stage_id or "").strip() or meta.get("active_stage_id") or meta["stages"][0]["stage_id"]
         return self.run_stage(
             run_id=resolved,
-            stage_id=stage_id,
+            stage_id=target_stage,
             prompt=text,
+            parent_steps=parent_steps,
             model=model,
             reasoning_effort=reasoning_effort,
             sandbox=sandbox,
@@ -1469,6 +1477,7 @@ class RunManager:
         stage_id: str,
         prompt: str,
         *,
+        parent_steps: str = "",
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         sandbox: Optional[str] = None,
@@ -1497,6 +1506,15 @@ class RunManager:
         effective_effort = reasoning_effort or meta.get("reasoning_effort")
         cwd = meta["cwd"]
         thread_id = meta.get("thread_id")
+
+        # Optional parent Antigravity step x~xxx context handoff (strictly opt-in)
+        parent_ctx_block = ""
+        clean_parent_steps = str(parent_steps or "").strip()
+        if clean_parent_steps:
+            bound_cid = str(meta.get("conversation_id") or "").strip()
+            if bound_cid:
+                parent_ctx_block = build_parent_steps_context(bound_cid, clean_parent_steps)
+        dispatched_prompt = f"{parent_ctx_block}\n\n{prompt}" if parent_ctx_block else prompt
 
         # Mark running and append prompt BEFORE potentially slow thread_start/resume
         # so the UI renders the user bubble and live indicator in <15ms.
@@ -1543,6 +1561,7 @@ class RunManager:
                 "model": effective_model,
                 "effort": effective_effort,
                 "sandbox": effective_sandbox,
+                "parent_steps": clean_parent_steps if parent_ctx_block else "",
             },
             status="completed",
         )
@@ -1582,7 +1601,7 @@ class RunManager:
 
                 turn_res = self.client.turn_start(
                     thread_id=thread_id,
-                    text=prompt,
+                    text=dispatched_prompt,
                     cwd=cwd,
                     model=effective_model,
                     effort=effective_effort,
@@ -1746,6 +1765,10 @@ class RunManager:
             turn_state.round_num,
             server_pid=os.getpid(),
         )
+        tpath = str(self.store.transcript_path(run_id))
+        epath = str(self.store.events_path(run_id))
+        step_start = int(events[0].get("seq") or 1) if events else 1
+        step_end = int(events[-1].get("seq") or step_start) if events else step_start
         return {
             "status": "running",
             "run_id": run_id,
@@ -1758,14 +1781,17 @@ class RunManager:
             "workspace_mode": meta.get("workspace_mode", "inherit"),
             "workspace_cwd": meta.get("cwd", ""),
             "workspace_branch": meta.get("workspace_branch", ""),
+            "transcript_path": tpath,
+            "events_path": epath,
+            "step_range": f"{step_start}..{step_end}",
             "events_so_far": len(events),
             "live_items_count": len(live_items),
             "recent_steps": recent,
             "wait_command": wait_cmd,
             "next_action": (
                 "Codex subagent is running in the background. Execute `wait_command` via `run_command` "
-                "(WaitMsBeforeAsync=10000, IsDaemon=false) and end your turn — the host will wake you "
-                "automatically with the full Verification Receipt as soon as Codex finishes. Do NOT poll."
+                "(WaitMsBeforeAsync=10000, NotificationTimeoutSeconds=300, IsDaemon=false) and end your turn — "
+                "the host will wake you automatically with the compact Verification Receipt and transcript step range. Do NOT poll."
             ),
         }
 

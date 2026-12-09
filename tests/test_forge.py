@@ -1348,6 +1348,138 @@ class CodexForgeTests(unittest.TestCase):
             else:
                 os.environ["CODEX_HOME"] = old_home
 
+    def test_v0114_step_transcript_parent_handoff_trimmed_tools_and_clean_clues(self) -> None:
+        from server.conversation_sync import build_parent_steps_context
+        from server.trace_store import clean_command_display
+        from server.wait_run import format_receipt_markdown, wait_for_run_round
+
+        # 1. Trimmed MCP tools/list exposes only the 6 lean native tools (no redundant trace/run_stage schemas)
+        ui_html = ROOT / "ui" / "dist" / "app.html"
+        mcp = CodexForgeMcpServer(self.manager, ui_html)
+        tools_resp = mcp.handle_message({"jsonrpc": "2.0", "id": 801, "method": "tools/list", "params": {}})
+        tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
+        model_tools = {name for name, t in tools.items() if (t.get("_meta") or {}).get("ui", {}).get("visibility") != ["app"]}
+        self.assertEqual(
+            model_tools,
+            {"forge_invoke", "forge_open_panel", "forge_steer", "forge_workspace", "forge_create_run", "forge_record_review"},
+        )
+        self.assertIn("parent_steps", tools["forge_invoke"]["inputSchema"]["properties"])
+        self.assertIn("stage_id", tools["forge_invoke"]["inputSchema"]["properties"])
+
+        # 2. Shell wrapper stripping for readable command summaries & transcripts
+        raw_pwsh = '"C:\\Users\\30959\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe" -Command "npm test -- --run"'
+        self.assertEqual(clean_command_display(raw_pwsh), "npm test -- --run")
+
+        # 3. Parent Antigravity step x~xxx context handoff (safe & path-traversal guarded)
+        fake_brain = Path(self.tmp.name) / "fake_brain"
+        conv_logs = fake_brain / "conv-parent-1" / ".system_generated" / "logs"
+        conv_logs.mkdir(parents=True, exist_ok=True)
+        (conv_logs / "transcript.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\nBuild vertical follow-up chips, NO settings page\n</USER_REQUEST>"}),
+                    json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file", "args": {"Path": "src/client/index.tsx"}}], "response": "Inspected turnTail slot and confirmed vertical flex layout."}),
+                    json.dumps({"step_index": 2, "type": "GENERIC", "content": "ok"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        ctx_block = build_parent_steps_context("conv-parent-1", "0-1", brain_dir=fake_brain)
+        self.assertIn('<parent_conversation_context conversation_id="conv-parent-1" steps="0..1">', ctx_block)
+        self.assertIn("Build vertical follow-up chips, NO settings page", ctx_block)
+        self.assertIn("src/client/index.tsx", ctx_block)
+        self.assertIn("vertical flex layout", ctx_block)
+        # Path traversal rejected
+        self.assertEqual(build_parent_steps_context("../escape", "0-1", brain_dir=fake_brain), "")
+
+        # 4. Compact 1-line-per-step transcript.jsonl + zero false-positive suspicious_clues
+        run = self.manager.create_run("Clean Receipt", str(self.work_dir), "Goal", ["S1"], conversation_id="conv-parent-1")
+        rid = run["run_id"]
+        src_file = self.work_dir / "app.tsx"
+        src_file.write_text("export const x = 'placeholder';\n", encoding="utf-8")
+
+        # Exit-0 Get-Content reading code containing error/placeholder/fallback/failed -> MUST yield 0 bogus clues!
+        self.store.append_event(
+            rid,
+            "stage-1",
+            1,
+            "command",
+            f"Ran {raw_pwsh[:40]}",
+            {
+                "command": '"C:\\Windows\\pwsh.exe" -Command "Get-Content app.tsx"',
+                "exit_code": 0,
+                "output": "const [error, setError] = useState(''); placeholder={t('x')} fallback failed " + ("z" * 400),
+            },
+            status="completed",
+        )
+        # Non-zero test command -> MUST be caught in failed_commands & suspicious_clues
+        self.store.append_event(
+            rid,
+            "stage-1",
+            1,
+            "command",
+            "Ran npm test",
+            {
+                "command": '"C:\\Windows\\pwsh.exe" -Command "npm test"',
+                "exit_code": 1,
+                "output": "AssertionError: expected 3 suggestions, received 1",
+            },
+            status="failed",
+        )
+        # Repeated transient network reconnect errors -> collapsed cleanly in compact markdown
+        for idx in range(1, 4):
+            self.store.append_event(
+                rid, "stage-1", 1, "error", f"Retrying after error: Reconnecting... {idx}/5",
+                {"message": f"Reconnecting... {idx}/5"}, status="failed",
+            )
+        # Added diff with real TODO -> caught; normal `fallback`/`error` in diff -> ignored
+        self.store.save_diffs(
+            rid, "stage-1", 1,
+            [{"path": "app.tsx", "kind": "update", "diff": "+const fallback = true;\n+// TODO: wire real handler\n"}],
+        )
+        self.store.append_event(
+            rid, "stage-1", 1, "file_change", "Edited app.tsx",
+            {"changes": [{"path": "app.tsx", "kind": "update", "added": 2, "removed": 0}]},
+            status="completed",
+        )
+
+        # Verify 1-line-per-step transcript.jsonl alignment & truncation marker
+        tp = self.store.transcript_path(rid)
+        self.assertTrue(tp.is_file())
+        tlines = [json.loads(ln) for ln in tp.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual([row["step"] for row in tlines], list(range(1, len(tlines) + 1)))
+        self.assertEqual(tlines[0]["cmd"], "Get-Content app.tsx")
+        self.assertIn("output", tlines[0].get("truncated_fields") or [])
+
+        # Verify receipt: zero false positives from step 1, catches step 2 AssertionError + step 6 TODO
+        receipt = self.store.build_verification_receipt(rid, "stage-1", 1, str(self.work_dir))
+        self.assertEqual(receipt["step_start"], 1)
+        self.assertEqual(receipt["step_end"], len(tlines))
+        self.assertEqual(receipt["step_range"], f"1..{len(tlines)}")
+        self.assertEqual(receipt["transcript_path"], str(tp))
+        clue_steps = {c["step"] for c in receipt["suspicious_clues"]}
+        self.assertNotIn(1, clue_steps)  # Exit-0 Get-Content NEVER triggers bogus clues!
+        self.assertIn(2, clue_steps)     # Failed npm test caught
+        self.assertIn(6, clue_steps)     # Real TODO in diff caught
+        self.assertEqual(receipt["failed_commands"][0]["command"], "npm test")
+
+        # Verify compact formatted receipt includes transcript path, step range, and collapsed reconnects
+        md = format_receipt_markdown(receipt, thread_id="thr-1", stage_status="completed")
+        self.assertIn(f"steps=1..{len(tlines)}", md)
+        self.assertIn(f"transcript: {tp}", md)
+        self.assertIn("transient network reconnects: ×3", md)
+        self.assertLess(len(md), 3500)
+
+        # 5. Live progress callback in wait_for_run_round works cleanly
+        progress_seen: list[str] = []
+        self.store.append_event(rid, "stage-1", 1, "receipt", "Turn completed", receipt, status="completed")
+        out_wait = wait_for_run_round(
+            self.store.data_dir, rid, "stage-1", 1, poll_sec=0.05, progress_interval_sec=0.01, on_progress=progress_seen.append
+        )
+        self.assertIn("[Verification Receipt]", out_wait)
+        self.assertIn("transcript:", out_wait)
+
 
 if __name__ == "__main__":
     unittest.main()

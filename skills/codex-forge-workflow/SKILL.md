@@ -7,47 +7,47 @@ description: >-
   锻造工作流.
 ---
 
-# Codex Forge Workflow — Multi-Stage 9.5/10 Orchestration Preset
+# Codex Forge Workflow — Multi-Stage Orchestration Preset
 
-Activate this workflow skill **only when the user explicitly requests** the full multi-stage Codex workflow (milestone planning, 10-point deduction scoring, 9.5/10 iterative quality gating, or `codex-forge-workflow` / 锻造工作流). For normal Codex subagent delegation, use the default `codex-forge` skill instead.
+Activate this skill **only when the user explicitly requests** multi-stage orchestration (`codex-forge-workflow` / 锻造工作流 / 9.5/10 scoring). For normal Codex subagent delegation, use the default `codex-forge` skill.
 
-This workflow runs strictly in the Gemini ↔ Codex orchestration and bookkeeping layer and **adds zero extra frontend UI** (no score pills, no scoreboard drawer, no approve buttons — the side pane remains 100% identical to the native Antigravity subagent UI).
+This preset runs purely in the Gemini ↔ Codex orchestration layer and **adds zero extra frontend UI** (the side pane remains 100% identical to the native Antigravity subagent UI).
+
+> **Single-Pass Fast Path ("不用评分 / 一轮出")**: If the user explicitly says to skip scoring or run single-pass stages, **do NOT call `forge_create_run` or `forge_record_review`** (zero wasted bookkeeping turns!). Simply plan the 2–4 milestones in Gemini (`update_steps`) and dispatch each phase via **`forge_invoke(run_id=..., prompt=..., reasoning_effort="medium"|"high")`** + `wait_command` on the same persistent `thread_id`.
 
 ## Tools (`codex-forge_forge`)
 
-- **`forge_create_run`** (`mode="review_preset"`): Initialize a multi-stage workflow run with explicit `stages`, `acceptance_criteria`, `target_score` (default `9.5`), and optional `git_snapshot`.
+- **`forge_create_run`** (`mode="review_preset"`): Initialize a scored multi-stage run with explicit `stages`, `acceptance_criteria`, `target_score` (default `9.5`), and optional `git_snapshot`.
 - **`forge_open_panel`**: Open the native live `aux_pane` streaming side pane for `run_id`.
-- **`forge_run_stage`**: Dispatch a stage or revision round asynchronously on the same persistent `thread_id`; returns immediately with `wait_command`.
+- **`forge_invoke`**: Unified stage & revision dispatcher (`run_id`, `stage_id`, `prompt`, `reasoning_effort`, optional `parent_steps`) on the exact same persistent `thread_id`. Returns `transcript_path` and `wait_command` immediately (<20ms).
 - **`forge_steer`**: Redirect (`steer`) or stop (`interrupt`) an active Codex turn mid-flight.
-- **`forge_search_trace`** / **`forge_read_trace`**: Inspect specific command logs or unified diffs on demand.
-- **`forge_record_review`**: Persist itemized 10-point deductions and stage pass/revise verdict (pure backend bookkeeping, renders no extra UI).
+- **`forge_record_review`**: Persist itemized 10-point deductions and `pass`/`revise` verdict (ONLY in scored mode — skip completely when scoring is disabled).
 
-## 5-Step Workflow
+## 5-Step Workflow (Gemini Plans → Codex Executes Fast)
 
-1. **Intent Alignment (Grill-Me)**
-   - If requirements are underspecified, ask 2–4 high-leverage clarifying questions in one compact batch (deliverables, `cwd`, sandbox level, target score override, optional `git_snapshot`). Skip immediately if requirements are already clear.
-2. **Research & Stage Spec**
-   - Inspect local files/toolchain directly (and use `search_web` when needed), then break the work into **2–4 independently verifiable milestone stages**, each with crisp, testable `acceptance_criteria`.
-3. **Create Workflow Run & Open Panel**
-   - Call **`forge_create_run(title, cwd, goal, stages, mode="review_preset", target_score=9.5, ...)`**.
-   - Call **`forge_open_panel(run_id=...)`** so the user can watch Codex stream live in the native side pane.
-4. **Persistent Single-Thread Stage Execution (Reactive Background Wakeup)**
-   - Dispatch each stage with **`forge_run_stage(run_id, stage_id, prompt)`** — returns immediately with `wait_command`.
-   - Run **`run_command(CommandLine=wait_command, WaitMsBeforeAsync=10000, toolSummary="Wait for Codex stage")`** (leave `IsDaemon=false`), then **end your turn** and let Antigravity wake you automatically with the full Verification Receipt when Codex finishes. Never poll or sleep.
-   - Every stage and every revision round reuses the exact same persistent `thread_id`; use **`forge_steer`** anytime mid-turn course correction or interruption is needed.
-5. **Objective Verification & 10-Point Deduction Gating**
-   - Never trust self-reported claims alone: inspect the deterministic **Verification Receipt** (`files_touched`, `empty_files`, `missing_files`, `failed_commands`, `suspicious_clues`), read real files/test results directly, and drill down via **`forge_search_trace`** / **`forge_read_trace`** for any red flags.
-   - Start from **10.0** and list itemized `{points, location, reason}` deductions, then call **`forge_record_review(run_id, stage_id, score, deductions, verdict, note)`**:
-     - If **`score < target_score`** (`verdict="revise"`): send the exact deduction items and file locations back to the same `stage_id` and `thread_id` via `forge_run_stage` + `run_command(wait_command)` for targeted revision.
-     - If **`score >= target_score`** (`verdict="pass"`): the stage passes and advances to the next pending stage until all stages complete.
-     - **Human early sign-off**: If the user says in chat to accept/advance a stage early, honor it immediately without blocking on 9.5/10.
+1. **Intent Alignment (Compact Grill-Me)**
+   - If requirements are underspecified, ask 2–4 high-leverage questions in one compact batch (deliverables, layout/UX details, non-goals, `cwd`, target score). Skip immediately if already clear.
+2. **Gemini Research & Lean Stage Spec**
+   - Inspect reference files/APIs once in Gemini and split work into **2–4 crisp milestones**. Record exact file paths, API signatures, and **explicit non-goals** (no unrequested settings pages, slash commands, or defensive fallbacks) so Codex never has to re-explore or guess.
+3. **Create Run (Scored Mode Only) & Open Panel**
+   - In scored mode, call **`forge_create_run(title, cwd, goal, stages, mode="review_preset", target_score=9.5, conversation_id=...)`**.
+   - Launch Stage 1 with **`forge_invoke(run_id, stage_id="stage-1", prompt, conversation_id, parent_steps="0-N", reasoning_effort=...)`** (passes parent research steps directly!).
+   - Call **`forge_open_panel(run_id, conversation_id)`** and **`run_command(CommandLine=wait_command, WaitMsBeforeAsync=10000, NotificationTimeoutSeconds=300, toolSummary="Wait for Codex stage")`** in parallel, then **end your turn**.
+4. **Persistent Single-Thread Stage Execution (Zero Polling)**
+   - Antigravity wakes you automatically with the compact Verification Receipt (`files_touched`, `failed_commands`, `suspicious_clues`, `step_range`, `transcript_path`).
+   - Every stage and revision round reuses the exact same `run_id` and `thread_id` via **`forge_invoke(run_id=..., stage_id=..., prompt=..., reasoning_effort=...)`**.
+   - Use **`forge_steer`** mid-turn if live progress shows Codex drifting or stalling.
+5. **Objective Verification & Native `step x~xxx` Inspection**
+   - Verify via the deterministic **Verification Receipt**, read key edited files directly, and inspect any Codex step range **`X..Y`** via native **`read_file(Path=transcript_path, StartLine=X, EndLine=Y)`** (reading the matching line in `events.jsonl` or `diffs/` only when `truncated_fields` is present).
+   - In scored mode, start from **10.0**, list itemized `{points, location, reason}` deductions, and call **`forge_record_review(run_id, stage_id, score, deductions, verdict, note)`**:
+     - If `score < target_score` (`verdict="revise"`): send the exact deduction list back via `forge_invoke(run_id, stage_id, prompt=...)` in the same turn.
+     - If `score >= target_score` (`verdict="pass"`): dispatch the next stage immediately via `forge_invoke` in the same turn!
+     - **Human early sign-off**: If the user accepts/advances early, honor it immediately without blocking on 9.5/10.
 
-## Execution Efficiency & Anti-Bloat Guardrails
+## Anti-Bloat & Speed Guardrails
 
-Strict 9.5/10 gating can trigger defensive over-engineering in Codex (dozens of redundant tests, repeated early builds, and 50+ serial inspection commands). Enforce these rules across every stage:
-
-- **Match `reasoning_effort` to the stage**: Pass `reasoning_effort="medium"` for scaffold, boilerplate, locale/UI wiring, packaging, and docs stages; use `"high"` for core architecture/logic or tricky debugging stages. Never default to `xhigh`/`max` unless the user explicitly asks for it.
-- **Prevent test bloat**: Do **not** demand large unit-test suites during early scaffold/foundation stages. Either defer tests to the dedicated verification stage or cap early-stage tests at **≤5–8 focused smoke tests** covering core contracts only (explicitly forbid exhaustive edge-case matrices or per-locale loops unless requested).
-- **Enforce `HARD STOP` stage isolation**: Never write soft escape hatches like *"feel free to..."* or *"unless a quick check is needed"*. When `npm install`, `typecheck`, `vitest`, or `build` belong to a later stage, include: `HARD STOP: Do NOT install or symlink node_modules, do NOT run build/test/pack, and do NOT run web_search in this stage.`
-- **Batch inspections to cut LLM round-trips**: Remind Codex in every stage brief to batch reference file reads/greps into 1–2 commands and run verification checks once after completing the stage's edits rather than after every individual file.
-- **Grade pragmatically**: Deduct points only for real functional, contract, security, or verification defects — **never** deduct for lean, focused test suites when the required behaviors are genuinely verified.
+- **Match `reasoning_effort` per stage**: Always pass `reasoning_effort="medium"` on scaffold, UI/CSS, i18n, packaging, and docs/SVG stages; use `"high"` ONLY on core logic/architecture or hard debugging stages. Never use `xhigh`/`max` unless explicitly requested.
+- **No Duplicate Research / No Local `web_search`**: Hand off Gemini's findings via concrete contracts + `parent_steps`; explicitly forbid `web_search` for local/workspace frameworks and instruct Codex to batch read-only inspections into 1–2 commands.
+- **Strict Minimalism (YAGNI)**: Explicitly ban unrequested settings pages, slash commands, or defensive fallback chains.
+- **Cap Tests Explicitly**: Defer full test runs to the verification stage or cap early-stage tests at **≤5–8 focused smoke tests**. Never deduct points for lean, focused test suites when required behaviors are genuinely verified.
+- **Enforce `HARD STOP` Stage Isolation**: State explicitly: `HARD STOP: Do NOT install/symlink node_modules, do NOT run build/test/pack, and do NOT run web_search in this stage.`

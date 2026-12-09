@@ -2,49 +2,52 @@
 name: codex-forge
 description: >-
   Delegate coding tasks to local Codex as a persistent native Antigravity
-  subagent via codex-forge_forge, with live side-pane streaming, mid-turn steer,
-  and trace inspection. Use for normal Codex subagent tasks; use
-  codex-forge-workflow only when multi-stage 9.5/10 gating is explicitly
-  requested.
+  subagent via codex-forge_forge, with live side-pane streaming, native
+  step-range transcript reading (step x~xxx), parent context handoff, and
+  mid-turn steer. Use for normal Codex subagent tasks; use codex-forge-workflow
+  only when multi-stage 9.5/10 scoring is explicitly requested.
 ---
 
 # Codex Forge — Native Codex Subagent
 
-Use local `codex app-server --stdio` through the `codex-forge_forge` MCP App server the exact same way you use Antigravity's native subagents (`invoke_subagent` / `send_message`): **instant background launch, zero wait-polling loops, reactive host wakeup on completion**, plus a 1:1 Antigravity live streaming side pane (`aux_pane` + inline status cards).
+Use local `codex app-server --stdio` through `codex-forge_forge` the exact same way you use Antigravity's native subagents (`invoke_subagent` / `send_message`): **Gemini plans & researches → Codex executes fast in the background → reactive host wakeup → native `read_file` on `transcript.jsonl` (`step x~xxx`)**.
 
 ## Tools (`codex-forge_forge`)
 
-- **`forge_invoke`**: Primary entrypoint. Launches Codex asynchronously in the background (<20ms) and returns `run_id` plus `wait_command`. Omit `run_id` to launch a fresh persistent Codex subagent; pass an existing `run_id` to send a follow-up message on the same `thread_id` (like `send_message`). Supports Antigravity-style `workspace` isolation: `"inherit"` (default), `"share"` (git worktree sharing parent repo storage), or `"branch"` (fully isolated clone on branch `codex-forge/<run_id>`).
+- **`forge_invoke`** *(primary)*: Launches a fresh persistent Codex subagent (omit `run_id`) or sends a follow-up / stage message on the same persistent `thread_id` (pass `run_id`, optional `stage_id`). Supports `workspace` isolation (`"inherit"`, `"share"`, `"branch"`), `reasoning_effort` (`"medium"` / `"high"`), and optional `parent_steps` (e.g. `"0-85"` or `"recent"`) to hand off parent Antigravity steps directly. Returns `run_id`, `transcript_path`, and `wait_command` immediately (<20ms).
 - **`forge_open_panel`**: Open or refresh the live `aux_pane` streaming side pane for `run_id`.
 - **`forge_steer`**: Send live mid-turn `steer` course corrections or `interrupt` to stop Codex immediately.
-- **`forge_workspace`**: Inspect (`status`), view net diff (`diff`), integrate edits back to the parent workspace (`apply`), or delete (`cleanup`) an isolated `share`/`branch` workspace.
-- **`forge_search_trace`** / **`forge_read_trace`**: Search or paginate persisted command outputs and unified file diffs on demand.
+- **`forge_workspace`**: Inspect (`status`), view net diff (`diff`), integrate edits back (`apply`), or delete (`cleanup`) an isolated `share`/`branch` workspace.
 
-## Standard Subagent Workflow (Reactive Background Wakeup)
+## Standard Subagent Workflow (Minimum Round-Trips)
 
 0. **Respect Trigger Mode**:
-   - Check the active `Codex Forge Subagent Trigger Policy` rule (and tool schema). In **`auto`** mode (`模型可自行触发`), you may delegate suitable coding tasks proactively; in **`manual`** mode (`必须用户命令触发`), **never** invoke Codex on your own — only invoke when the user explicitly commands or asks to use Codex, and pass `user_requested=true`.
+   - Check the active `Codex Forge Subagent Trigger Policy` rule. In **`auto`** mode, you may delegate proactively; in **`manual`** mode (`必须用户命令触发`), **never** invoke Codex on your own — only invoke when explicitly asked by the user and pass `user_requested=true`.
 
-1. **Launch Codex asynchronously**:
-   - Call **`forge_invoke(prompt, cwd, title, conversation_id)`**. Always pass your current `Conversation ID` from `<user_information>` as `conversation_id` so the Codex subagent is strictly scoped to this conversation (invisible/unopenable in other conversations and auto-archived when this conversation is archived). Omit `model`, `reasoning_effort`, `sandbox`, and `approval_policy` unless the user specifies overrides so the subagent inherits `~/.codex/config.toml` or live panel settings.
-   - `forge_invoke` returns immediately with `run_id` and `wait_command` (no blocking).
-2. **Open live side pane & hand off wakeup to the host**:
-   - Call **`forge_open_panel(run_id=..., conversation_id=...)`** so the user can watch Codex's reasoning, shell commands, file edits, and streaming output live in the side pane.
-   - In the same turn, call **`run_command(CommandLine=wait_command, WaitMsBeforeAsync=10000, toolSummary="Wait for Codex subagent")`** (leave `IsDaemon=false`).
-   - If Codex finishes within 10s, `run_command` returns the Verification Receipt immediately. Otherwise it runs silently in the background — **end your turn (or do independent parallel work)** and wait for Antigravity to wake you up automatically with the complete Verification Receipt. **Never poll, sleep, or call wait tools in a loop.**
-3. **Continue on the same `thread_id` or steer mid-flight**:
-   - For follow-up work on the same task, always pass the existing `run_id` to **`forge_invoke(run_id=..., prompt=...)`** rather than spawning a fresh subagent, then run the new `wait_command` the same way.
-   - To redirect or stop an active turn, call **`forge_steer(run_id, action="steer", message="...")`** or `action="interrupt"`.
-4. **Verify concisely**:
-   - Inspect the deterministic **Verification Receipt** delivered when the background waiter finishes (`files_touched`, `failed_commands`, `suspicious_clues`, `codex_reply_excerpt`).
-   - Only call **`forge_search_trace`** / **`forge_read_trace`** when you need to inspect a specific failing command output or file diff.
-   - Stay in pure native subagent mode: do **not** run Grill-Me interviews, force multi-stage splits, or call `forge_record_review` here. (Only use the separate `codex-forge-workflow` skill if the user explicitly asks for the full multi-stage 10-point deduction workflow.)
+1. **Plan & Research in Gemini First (Zero Duplicate Exploration)**:
+   - Clarify user intent, inspect key reference files/APIs once in Gemini, and distill exact file paths, layout/API contracts, and strict non-goals.
+   - **Never** dump "go inspect 15 reference files first" onto Codex after Gemini already read them. Pass concrete specs + optional `parent_steps="0-N"` (or `"recent"`) so Codex starts editing immediately.
 
-## Execution Efficiency & Scope Discipline
+2. **Launch Codex & Hand Off Wakeup in 2 Fast Steps**:
+   - Call **`forge_invoke(prompt, cwd, title, conversation_id, reasoning_effort="medium"|"high", parent_steps=...)`** (always pass your current `Conversation ID` from `<user_information>`).
+   - In the next turn, call **`forge_open_panel(run_id, conversation_id)`** (only on first launch; follow-ups auto-focus!) and **`run_command(CommandLine=wait_command, WaitMsBeforeAsync=10000, NotificationTimeoutSeconds=300, toolSummary="Wait for Codex subagent")`** in parallel.
+   - If Codex finishes within 10s, you get the compact Verification Receipt immediately. Otherwise **end your turn immediately** — Antigravity wakes you automatically on completion (and `wait_run.py` streams live `[step K · Ns]` progress lines if `NotificationTimeoutSeconds` fires). **Never poll or sleep.**
 
-High-latency/high-reasoning Codex sessions slow down dramatically when prompts invite dozens of serial shell round-trips or bloated test suites. Always apply these guardrails when briefing Codex:
+3. **Continue on the Same `thread_id` or Steer Mid-Flight**:
+   - For follow-ups or next phases on the same task, pass the existing `run_id` to **`forge_invoke(run_id=..., prompt=...)`** — never spawn a duplicate run.
+   - If live progress shows Codex drifting, over-testing, or running `web_search` unnecessarily, call **`forge_steer(run_id, action="steer", message="...")`** immediately!
 
-- **Right-size `reasoning_effort`**: Inherit `high` for complex architecture or hard debugging; pass `reasoning_effort="medium"` for scaffolding, UI/CSS tweaks, docs, or straightforward edits. Reserve `xhigh`/`max` strictly for explicit user requests.
-- **Cap test scope explicitly (anti-over-testing)**: Never leave testing open-ended ("write comprehensive tests"). For scaffolding/foundation tasks, either skip tests until the verification step or cap at **3–8 focused smoke tests** covering only the core contract — explicitly forbid exhaustive edge-case matrices, per-locale loops, or >15 tests unless the user asked for full test coverage.
-- **Minimize serial tool round-trips**: Instruct Codex to **batch read-only inspections** (inspect multiple reference files/patterns in 1–2 commands rather than 20+ single-file reads/greps), finish cohesive file edits before running typecheck/tests once at the end, and **skip `web_search`** unless external live docs are strictly required.
-- **Use `HARD STOP` boundaries, not soft hints**: Avoid vague phrasing like *"feel free to..."* or *"unless a quick check is needed"*. When build, `npm install`, or tests belong to a later step, state explicitly: `HARD STOP: Do NOT install/symlink dependencies, do NOT run build/test/pack, and do NOT modify files outside the listed scope.`
+4. **Verify via Compact Receipt & Native `step x~xxx` Reading**:
+   - Inspect the deterministic **Verification Receipt** (`files_touched`, `failed_commands`, `suspicious_clues`, `codex_reply_excerpt`, `step_range`, `transcript_path`).
+   - Need to inspect what Codex did in steps `X..Y`? Use native **`read_file(Path=transcript_path, StartLine=X, EndLine=Y)`** — 1 compact JSON line per step (`step 1..N`), identical to Antigravity native subagents! Only read the matching single line in `events.jsonl` or `diffs/` when `truncated_fields` is present.
+   - Stay in pure native subagent mode: do **not** call `forge_create_run` or `forge_record_review` here.
+
+## Fast, Minimal Codex Execution Guardrails
+
+Slow, bloated Codex turns almost always come from over-scoping, `high` reasoning on routine work, or unrequested defensive engineering. Enforce these in every brief:
+
+- **Right-size `reasoning_effort`**: Pass `reasoning_effort="medium"` by default for scaffolding, UI/CSS, i18n, docs, packaging, and straightforward edits. Use `"high"` ONLY for complex core architecture or hard debugging. Never use `xhigh`/`max` unless explicitly requested.
+- **Strict Minimalism (YAGNI)**: Build **ONLY** what the user explicitly requested. Explicitly forbid unrequested settings pages, extra slash commands, defensive fallback chains, or speculative abstractions.
+- **Zero Duplicate Exploration & No Useless `web_search`**: Give Codex the exact file paths and interface signatures Gemini already verified. Explicitly state: *"Do NOT run `web_search` for local/workspace frameworks and batch any read-only checks into 1–2 commands."*
+- **Cap Tests Explicitly**: Never write "write comprehensive tests". For scaffolding/foundation tasks, skip tests until the verification step or cap at **3–8 focused smoke tests** covering the core contract only (no exhaustive matrices or per-locale loops).
+- **Use `HARD STOP` Boundaries**: Replace soft hints (*"unless a quick check is needed"*) with explicit `HARD STOP: Do NOT install dependencies, do NOT run build/test/pack, and do NOT modify files outside the listed scope.`

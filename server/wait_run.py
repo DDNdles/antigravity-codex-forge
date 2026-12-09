@@ -34,47 +34,61 @@ def format_receipt_markdown(
     thread_id: Optional[str] = None,
     stage_status: str = "completed",
 ) -> str:
-    """Format a compact, high-signal Verification Receipt summary for the parent agent."""
+    """Format a compact (<3.5 KB), never-truncated Verification Receipt for the parent agent."""
     dur_ms = receipt.get("duration_ms")
     dur_str = f"{dur_ms / 1000.0:.1f}s" if isinstance(dur_ms, (int, float)) else "-"
+    step_range = str(receipt.get("step_range") or "").strip()
+    step_part = f" | steps={step_range}" if step_range and step_range != "-" else ""
     lines = [
-        f"[Verification Receipt] run_id={receipt['run_id']} | stage={receipt['stage_id']} | round={receipt['round']} | turn_status={receipt['turn_status']} | duration={dur_str}",
-        f"thread_id: {thread_id or '-'} | stage_status: {stage_status}",
-        f"Events recorded: {receipt.get('events_count', 0)} ({json.dumps(receipt.get('counts_by_kind') or {}, ensure_ascii=False)})",
+        f"[Verification Receipt] run_id={receipt['run_id']} | stage={receipt['stage_id']} | round={receipt['round']} | turn_status={receipt['turn_status']} | duration={dur_str}{step_part}",
+        f"thread_id: {thread_id or '-'} | stage_status: {stage_status} | events: {receipt.get('events_count', 0)}",
     ]
+    tpath = str(receipt.get("transcript_path") or "").strip()
+    if tpath:
+        lines.append(f"transcript: {tpath}")
 
     files = receipt.get("files_touched") or []
     lines.append(f"Files touched ({len(files)}):")
-    for f in files[:30]:
+    for f in files[:18]:
         sz = f"{f['size_bytes']} B" if f.get("size_bytes") is not None else "n/a"
         flag = f" [ANOMALY: {f['anomaly']}]" if f.get("anomaly") else ""
         lines.append(f"  - {f['kind']} {f['path']} (+{f['added']} -{f['removed']}, {sz}){flag}")
-    if len(files) > 30:
-        lines.append(f"  … and {len(files) - 30} more files")
+    if len(files) > 18:
+        lines.append(f"  … +{len(files) - 18} more files (see transcript)")
 
     if receipt.get("empty_files"):
-        lines.append(f"WARNING empty (0 B) files: {', '.join(receipt['empty_files'])}")
+        lines.append(f"WARNING empty (0 B) files: {', '.join(receipt['empty_files'][:8])}")
     if receipt.get("missing_files"):
-        lines.append(f"WARNING missing files: {', '.join(receipt['missing_files'])}")
+        lines.append(f"WARNING missing files: {', '.join(receipt['missing_files'][:8])}")
 
     failed_cmds = receipt.get("failed_commands") or []
     lines.append(f"Commands executed: {receipt.get('commands_total', 0)} | Non-zero/failed: {len(failed_cmds)}")
-    for fc in failed_cmds[:10]:
+    for fc in failed_cmds[:5]:
+        step_lbl = f"step {fc['step']}" if fc.get("step") else fc.get("event_id", "-")
         lines.append(
-            f"  - [{fc['event_id']}] exit={fc['exit_code']} cmd=`{fc['command']}` tail={fc['output_tail'][:160]!r}"
+            f"  - [{step_lbl}] exit={fc['exit_code']} `{str(fc.get('command') or '')[:120]}` tail={str(fc.get('output_tail') or '')[:120]!r}"
         )
+    if len(failed_cmds) > 5:
+        lines.append(f"  … +{len(failed_cmds) - 5} more failed commands (see transcript)")
 
     err_evs = receipt.get("error_events") or []
     if err_evs:
-        lines.append(f"Error events ({len(err_evs)}):")
-        for ee in err_evs[:8]:
-            lines.append(f"  - [{ee['event_id']}] {ee['message']}")
+        reconnect_cnt = sum(1 for ee in err_evs if "reconnecting" in str(ee.get("message") or "").lower())
+        other_errs = [ee for ee in err_evs if "reconnecting" not in str(ee.get("message") or "").lower()]
+        if other_errs or reconnect_cnt:
+            lines.append(f"Error events ({len(err_evs)}):")
+            for ee in other_errs[:5]:
+                step_lbl = f"step {ee['step']}" if ee.get("step") else ee.get("event_id", "-")
+                lines.append(f"  - [{step_lbl}] {str(ee.get('message') or '')[:160]}")
+            if reconnect_cnt:
+                lines.append(f"  - transient network reconnects: ×{reconnect_cnt}")
 
     clues = receipt.get("suspicious_clues") or []
     if clues:
-        lines.append(f"Suspicious clues ({len(clues)} — inspect with forge_search_trace/forge_read_trace):")
-        for cl in clues[:12]:
-            lines.append(f"  - [{cl['event_id']}] ({cl['kind']}/{cl['keyword']}) {cl['snippet']}")
+        lines.append(f"Suspicious clues ({len(clues)}):")
+        for cl in clues[:6]:
+            step_lbl = f"step {cl['step']}" if cl.get("step") else cl.get("event_id", "-")
+            lines.append(f"  - [{step_lbl}] ({cl['kind']}/{cl['keyword']}) {str(cl.get('snippet') or '')[:120]}")
 
     excerpt = receipt.get("codex_reply_excerpt") or ""
     if excerpt:
@@ -164,9 +178,10 @@ def _scan_events(
     events_path: Path,
     stage_id: str,
     target_round: int,
-) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]], Optional[dict[str, Any]]]:
     receipt_ev: Optional[dict[str, Any]] = None
     error_evs: list[dict[str, Any]] = []
+    latest_ev: Optional[dict[str, Any]] = None
     try:
         with open(events_path, "r", encoding="utf-8") as fh:
             for raw in fh:
@@ -183,6 +198,7 @@ def _scan_events(
                     continue
                 if ev_round < target_round:
                     continue
+                latest_ev = ev
                 kind = ev.get("kind")
                 if kind == "receipt":
                     receipt_ev = ev
@@ -190,7 +206,7 @@ def _scan_events(
                     error_evs.append(ev)
     except OSError:
         pass
-    return receipt_ev, error_evs
+    return receipt_ev, error_evs, latest_ev
 
 
 def wait_for_run_round(
@@ -201,13 +217,20 @@ def wait_for_run_round(
     *,
     server_pid: Optional[int] = None,
     poll_sec: float = 0.25,
+    progress_interval_sec: float = 0.0,
+    on_progress: Optional[Any] = None,
 ) -> str:
     """Block efficiently until `(run_id, stage_id, target_round)` finishes and return formatted text."""
     run_dir = Path(data_dir) / "runs" / run_id
     events_path = run_dir / "events.jsonl"
+    transcript_path = run_dir / "transcript.jsonl"
     meta_path = run_dir / "meta.json"
 
+    started_t = time.monotonic()
     last_ev_sig: Optional[tuple[int, int]] = None
+    last_progress_seq = 0
+    last_progress_t = started_t
+    progress_lines_emitted = 0
     terminal_seen_at: Optional[float] = None
     pid_dead_seen_at: Optional[float] = None
     last_pid_check = 0.0
@@ -220,9 +243,10 @@ def wait_for_run_round(
         except OSError:
             ev_sig = None
 
+        now_t = time.monotonic()
         if ev_sig is not None and ev_sig != last_ev_sig:
             last_ev_sig = ev_sig
-            receipt_ev, _ = _scan_events(events_path, stage_id, target_round)
+            receipt_ev, _, latest_ev = _scan_events(events_path, stage_id, target_round)
             if receipt_ev is not None and isinstance(receipt_ev.get("payload"), dict):
                 meta = _read_meta(meta_path) or {}
                 stage_status = str(meta.get("status") or "completed")
@@ -235,10 +259,25 @@ def wait_for_run_round(
                     thread_id=meta.get("thread_id"),
                     stage_status=stage_status,
                 )
+            if (
+                callable(on_progress)
+                and progress_interval_sec > 0
+                and latest_ev is not None
+                and progress_lines_emitted < 25
+            ):
+                cur_seq = int(latest_ev.get("seq") or 0)
+                if cur_seq > last_progress_seq and (now_t - last_progress_t) >= progress_interval_sec:
+                    elapsed = int(now_t - started_t)
+                    kind = str(latest_ev.get("kind") or "step")
+                    summ = str(latest_ev.get("summary") or "")[:100]
+                    hint = f" | transcript: {transcript_path}" if progress_lines_emitted == 0 else ""
+                    on_progress(f"[step {cur_seq} · {elapsed}s] {kind}: {summ}{hint}")
+                    last_progress_seq = cur_seq
+                    last_progress_t = now_t
+                    progress_lines_emitted += 1
 
         # 2. Check meta.json for terminal failure/abort before receipt was emitted
         meta = _read_meta(meta_path)
-        now_t = time.monotonic()
         if meta is not None:
             status = str(meta.get("status") or "")
             active_round = int(meta.get("active_round") or 0)
@@ -254,7 +293,7 @@ def wait_for_run_round(
                     terminal_seen_at = now_t
                 elif (now_t - terminal_seen_at) >= 0.5:
                     # Final re-scan in case receipt flushed right before meta update
-                    receipt_ev, error_evs = _scan_events(events_path, stage_id, target_round)
+                    receipt_ev, error_evs, _ = _scan_events(events_path, stage_id, target_round)
                     if receipt_ev is not None and isinstance(receipt_ev.get("payload"), dict):
                         return format_receipt_markdown(
                             receipt_ev["payload"],
@@ -264,6 +303,7 @@ def wait_for_run_round(
                     lines = [
                         f"[Codex Forge · {status.upper()}] run_id={run_id} | stage={stage_id} | round={target_round}",
                         f"thread_id: {meta.get('thread_id') or '-'} | focus: {meta.get('active_focus') or status}",
+                        f"transcript: {transcript_path}",
                     ]
                     if error_evs:
                         lines.append("Errors:")
@@ -281,7 +321,7 @@ def wait_for_run_round(
                 if pid_dead_seen_at is None:
                     pid_dead_seen_at = now_t
                 elif (now_t - pid_dead_seen_at) >= 0.5:
-                    receipt_ev, _ = _scan_events(events_path, stage_id, target_round)
+                    receipt_ev, _, _ = _scan_events(events_path, stage_id, target_round)
                     if receipt_ev is not None and isinstance(receipt_ev.get("payload"), dict):
                         meta_final = _read_meta(meta_path) or {}
                         return format_receipt_markdown(
@@ -311,6 +351,12 @@ def main() -> None:
     parser.add_argument("--round", type=int, default=1, dest="round_num", help="Target round number.")
     parser.add_argument("--server-pid", type=int, default=0, help="Optional MCP server PID for crash detection.")
     parser.add_argument("--poll-ms", type=int, default=250, help="Polling interval in milliseconds.")
+    parser.add_argument(
+        "--progress-sec",
+        type=float,
+        default=20.0,
+        help="Emit concise 1-line live step progress every N seconds while waiting (0 to disable).",
+    )
     args = parser.parse_args()
 
     # Stamp the real Antigravity conversation ID from shell env if missing, and
@@ -333,6 +379,8 @@ def main() -> None:
         target_round=max(1, args.round_num),
         server_pid=(args.server_pid if args.server_pid > 0 else None),
         poll_sec=max(0.05, args.poll_ms / 1000.0),
+        progress_interval_sec=max(0.0, float(args.progress_sec)),
+        on_progress=(lambda line: print(line, flush=True)) if float(args.progress_sec) > 0 else None,
     )
     print(out, flush=True)
 

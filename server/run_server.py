@@ -87,6 +87,8 @@ def _format_receipt_markdown(res: dict[str, Any]) -> str:
         if ws_mode != "inherit":
             branch_part = f" | branch: {res['workspace_branch']}" if res.get("workspace_branch") else ""
             lines.append(f"workspace: {ws_mode} ({res.get('workspace_cwd', '')}){branch_part}")
+        if res.get("transcript_path"):
+            lines.append(f"transcript: {res['transcript_path']} (read any step range via read_file StartLine/EndLine)")
         if res.get("wait_command"):
             lines.append(f"wait_command: {res['wait_command']}")
         recent = res.get("recent_steps") or []
@@ -202,25 +204,30 @@ class CodexForgeMcpServer:
                 "title": "Invoke or Message Codex Subagent",
                 "description": (
                     trigger_prefix
-                    + "Default Antigravity native subagent tool backed by local Codex (`codex app-server --stdio`). "
-                    "Omit `run_id` to launch a fresh persistent Codex subagent for a task; pass an existing `run_id` "
-                    "to send a follow-up message on the exact same persistent `thread_id` (like `send_message`). "
-                    "Dispatches immediately in the background (like `invoke_subagent`) and returns `run_id` plus a "
-                    "`wait_command`: pair with `forge_open_panel(run_id)` for live side-pane streaming and execute "
-                    "`wait_command` via `run_command` (WaitMsBeforeAsync=10000), then end your turn — Antigravity "
-                    "wakes you automatically with the full Verification Receipt when Codex finishes."
+                    + "Unified Antigravity native subagent tool backed by local Codex (`codex app-server --stdio`). "
+                    "Omit `run_id` to launch a fresh persistent Codex subagent; pass an existing `run_id` "
+                    "(and optional `stage_id`) to send a follow-up or stage turn on the exact same `thread_id`. "
+                    "Supports optional `parent_steps` (e.g. '0-85' or 'recent') to hand off parent Antigravity steps "
+                    "so Codex skips duplicate file exploration. Dispatches immediately (<20ms) and returns "
+                    "`run_id`, `transcript_path` (1-line-per-step JSONL readable via `read_file` StartLine/EndLine), "
+                    "and `wait_command`: execute `wait_command` via `run_command` (WaitMsBeforeAsync=10000, "
+                    "NotificationTimeoutSeconds=300) and end your turn to wake up automatically with the Verification Receipt."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "prompt": {
                             "type": "string",
-                            "description": "Clear task prompt or follow-up message for the Codex subagent.",
+                            "description": "Clear, concrete task prompt or follow-up message for the Codex subagent.",
                         },
                         "user_requested": user_req_prop,
                         "run_id": {
                             "type": "string",
                             "description": "Optional existing run_id to continue on the same persistent thread_id. Omit to spawn a new Codex subagent.",
+                        },
+                        "stage_id": {
+                            "type": "string",
+                            "description": "Optional stage_id when continuing a multi-stage workflow run (defaults to active stage).",
                         },
                         "title": {
                             "type": "string",
@@ -233,6 +240,13 @@ class CodexForgeMcpServer:
                         "conversation_id": {
                             "type": "string",
                             "description": "Current Antigravity Conversation ID from <user_information> so this Codex subagent is strictly scoped to (and archived with) this conversation.",
+                        },
+                        "parent_steps": {
+                            "type": "string",
+                            "description": (
+                                "Optional parent Antigravity step range to hand off to Codex (e.g. '0-85', '20..60', 'last:15', or 'recent'). "
+                                "Extracts a compact digest of parent requirements, already-inspected files, and decisions so Codex does not redo research."
+                            ),
                         },
                         "workspace": {
                             "type": "string",
@@ -248,7 +262,7 @@ class CodexForgeMcpServer:
                         "model": {"type": "string", "description": "Optional registered Codex model override."},
                         "reasoning_effort": {
                             "type": "string",
-                            "description": "Optional Codex reasoning effort (e.g. none, low, medium, high, xhigh, max, ultra).",
+                            "description": "Optional Codex reasoning effort ('medium' recommended for scaffolding/UI/docs/packaging; 'high' for core logic/debugging).",
                         },
                         "sandbox": {
                             "type": "string",
@@ -366,86 +380,6 @@ class CodexForgeMcpServer:
                     },
                 },
                 "_meta": PANEL_UI_META,
-            },
-            {
-                "name": "forge_run_stage",
-                "title": "Run Codex Stage",
-                "description": (
-                    trigger_prefix
-                    + "Dispatch a stage prompt (or revision feedback) asynchronously onto the run's persistent Codex thread_id. "
-                    "Never resets the thread. Returns immediately with `wait_command`: execute via `run_command` "
-                    "(WaitMsBeforeAsync=10000) and end your turn to be woken up automatically with the Verification Receipt."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "run_id": {"type": "string"},
-                        "stage_id": {"type": "string", "description": "Optional target stage ID (defaults to active stage, e.g. stage-1)."},
-                        "prompt": {"type": "string", "description": "Prompt or follow-up instruction for Codex."},
-                        "conversation_id": {"type": "string", "description": "Current Antigravity Conversation ID."},
-                        "user_requested": user_req_prop,
-                        "model": {"type": "string", "description": "Optional model override for this turn."},
-                        "reasoning_effort": {
-                            "type": "string",
-                            "description": "Optional reasoning effort override (e.g. none, low, medium, high, xhigh, max, ultra).",
-                        },
-                        "sandbox": {
-                            "type": "string",
-                            "enum": ["workspace-write", "danger-full-access", "read-only"],
-                            "description": "Optional sandbox override for this turn.",
-                        },
-                    },
-                    "required": ["run_id", "prompt", "user_requested"] if manual else ["run_id", "prompt"],
-                },
-                "_meta": INLINE_UI_META,
-            },
-            {
-                "name": "forge_search_trace",
-                "title": "Search Codex Trace",
-                "description": (
-                    "Search persisted Codex trajectory events (commands, outputs, messages, diffs, reasoning, errors) "
-                    "on demand by regex/keyword or error filter without dumping full logs into context."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "run_id": {"type": "string"},
-                        "stage_id": {"type": "string", "description": "Optional stage_id filter."},
-                        "query": {"type": "string", "description": "Keyword or regex query.", "default": ""},
-                        "kinds": {
-                            "type": "array",
-                            "items": {
-                                "type": "string",
-                                "enum": ["message", "command", "diff", "file_change", "reasoning", "error", "mcp_tool", "review"],
-                            },
-                            "description": "Optional event kind filters.",
-                        },
-                        "only_errors": {"type": "boolean", "default": False},
-                        "limit": {"type": "integer", "default": 20},
-                    },
-                    "required": ["run_id"],
-                },
-            },
-            {
-                "name": "forge_read_trace",
-                "title": "Read Trace Item or File Diff",
-                "description": (
-                    "Read paginated full stdout/stderr/reasoning/message for a specific event_id, "
-                    "or read the stored unified diff for a specific file_path."
-                ),
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "run_id": {"type": "string"},
-                        "event_id": {"type": "string", "description": "Event ID from receipt or forge_search_trace (e.g. ev-000012)."},
-                        "file_path": {"type": "string", "description": "File path to read its unified diff."},
-                        "stage_id": {"type": "string", "description": "Optional stage_id when reading a file diff."},
-                        "round": {"type": "integer", "description": "Optional round number when reading a file diff."},
-                        "offset": {"type": "integer", "default": 0},
-                        "limit": {"type": "integer", "default": 4000},
-                    },
-                    "required": ["run_id"],
-                },
             },
             {
                 "name": "forge_record_review",
@@ -781,10 +715,12 @@ class CodexForgeMcpServer:
             res = self.manager.invoke_subagent(
                 prompt=str(args["prompt"]),
                 run_id=str(args.get("run_id") or ""),
+                stage_id=str(args.get("stage_id") or ""),
                 title=str(args.get("title") or ""),
                 cwd=str(args.get("cwd") or ""),
                 workspace=args.get("workspace"),
                 conversation_id=cid,
+                parent_steps=str(args.get("parent_steps") or ""),
                 model=args.get("model"),
                 reasoning_effort=args.get("reasoning_effort"),
                 sandbox=args.get("sandbox"),
@@ -895,6 +831,7 @@ class CodexForgeMcpServer:
                 run_id=str(args["run_id"]),
                 stage_id=str(args.get("stage_id") or ""),
                 prompt=str(args["prompt"]),
+                parent_steps=str(args.get("parent_steps") or ""),
                 model=args.get("model"),
                 reasoning_effort=args.get("reasoning_effort"),
                 sandbox=args.get("sandbox"),

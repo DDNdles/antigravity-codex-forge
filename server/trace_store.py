@@ -19,9 +19,43 @@ from typing import Any, Optional
 SUSPICIOUS_PATTERN = re.compile(
     r"\b("
     r"traceback|exception|fatal|panic|assertionerror|syntaxerror|typeerror|valueerror|"
-    r"error|failed|failure|fallback|skipped|placeholder|mock|todo|fixme|"
-    r"not implemented|notimplementederror|stub"
+    r"error|failed|failure|skipped|not implemented|notimplementederror"
     r")\b",
+    re.IGNORECASE,
+)
+
+# High-signal unfinished-code markers for newly added diff lines (avoid false positives on
+# normal `error`, `fallback`, `placeholder`, `mock` identifiers in production/test code).
+DIFF_TODO_PATTERN = re.compile(
+    r"(?:\b(TODO|FIXME|XXX|NotImplementedError|not implemented)\b|unimplemented!\s*\(|throw\s+new\s+Error\s*\(\s*['\"]not implemented)",
+    re.IGNORECASE,
+)
+
+# High-signal blocker markers for Codex assistant prose.
+MESSAGE_BLOCKER_PATTERN = re.compile(
+    r"\b(TODO|FIXME|not implemented|could not complete|unable to (?:run|verify|complete)|skipped (?:test|tests|verification))\b",
+    re.IGNORECASE,
+)
+
+# Shell wrapper prefix stripper for clean command summaries & transcripts.
+_SHELL_WRAPPER_RE = re.compile(
+    r'^(?:"[^"]*(?:pwsh|powershell|cmd|bash|sh|zsh)(?:\.exe)?"|(?:pwsh|powershell|cmd|bash|sh|zsh)(?:\.exe)?)\s+'
+    r'(?:-(?:NoLogo|NoProfile|NonInteractive|ExecutionPolicy\s+\S+)\s+)*'
+    r'(?:-Command|-c|-lc|/c|/C)\s+',
+    re.IGNORECASE,
+)
+
+_VERIFY_CMD_RE = re.compile(
+    r"\b(pytest|unittest|vitest|jest|mocha|ava|cargo\s+(?:test|check|build)|go\s+(?:test|build|vet)|"
+    r"npm\s+(?:test|run\s+(?:test|build|verify|typecheck|lint|check)|pack)|"
+    r"pnpm\s+(?:test|build|lint|typecheck)|yarn\s+(?:test|build|lint)|"
+    r"tsc\b|eslint\b|ruff\b|mypy\b|flake8\b|pyright\b|node\s+scripts/(?:build|verify))\b",
+    re.IGNORECASE,
+)
+
+_READONLY_INSPECT_RE = re.compile(
+    r"^\s*(?:Get-Content|gc\b|cat\b|type\b|rg\b|grep\b|Select-String|Get-ChildItem|gci\b|ls\b|dir\b|"
+    r"head\b|tail\b|sed\s+-n|git\s+(?:status|log|show|diff|branch|rev-parse)|foreach\s*\()",
     re.IGNORECASE,
 )
 
@@ -30,6 +64,137 @@ BENIGN_ZERO_PATTERN = re.compile(
     r"\b(0|no|zero|without)\s+(errors?|failures?|failed|warnings?|skipped)\b",
     re.IGNORECASE,
 )
+
+
+def clean_command_display(cmd: str) -> str:
+    """Strip Windows PowerShell / bash launcher boilerplate for readable summaries & transcripts."""
+    s = " ".join((cmd or "").strip().split())
+    if not s:
+        return ""
+    stripped = _SHELL_WRAPPER_RE.sub("", s, count=1).strip()
+    if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
+        stripped = stripped[1:-1].strip()
+    # Clean escaped quotes left by JSON/pwsh wrapping
+    stripped = stripped.replace('\\"', '"')
+    return stripped or s
+
+
+def _is_verification_command(cmd: str) -> bool:
+    clean = clean_command_display(cmd)
+    if not clean:
+        return False
+    if _READONLY_INSPECT_RE.match(clean) and not _VERIFY_CMD_RE.search(clean):
+        return False
+    return bool(_VERIFY_CMD_RE.search(clean))
+
+
+def _format_ts_hms(ts_ms: Any) -> str:
+    try:
+        sec = float(ts_ms) / 1000.0
+        return time.strftime("%H:%M:%S", time.gmtime(sec))
+    except Exception:
+        return ""
+
+
+def format_transcript_entry(event: dict[str, Any]) -> dict[str, Any]:
+    """Convert a full events.jsonl record into an ultra-compact 1-line Antigravity-style step."""
+    seq = int(event.get("seq") or 0)
+    kind = str(event.get("kind") or "unknown")
+    payload = event.get("payload") or {}
+    entry: dict[str, Any] = {
+        "step": seq,
+        "event_id": str(event.get("event_id") or f"ev-{seq:06d}"),
+        "stage": event.get("stage_id") or "",
+        "round": int(event.get("round") or 0),
+        "ts": _format_ts_hms(event.get("ts_ms")),
+        "kind": kind,
+        "status": str(event.get("status") or "completed"),
+        "summary": str(event.get("summary") or "")[:160],
+    }
+    truncated: list[str] = []
+
+    if kind == "command":
+        raw_cmd = str(payload.get("command") or "")
+        clean_cmd = clean_command_display(raw_cmd)
+        entry["cmd"] = clean_cmd[:220]
+        if len(clean_cmd) > 220:
+            truncated.append("command")
+        if payload.get("exit_code") is not None:
+            entry["exit_code"] = payload.get("exit_code")
+        if payload.get("duration_ms") is not None:
+            entry["duration_ms"] = payload.get("duration_ms")
+        out = strip_ansi(str(payload.get("output") or "")).strip()
+        if out:
+            compact_out = " ".join(out.split())
+            if len(compact_out) > 220:
+                entry["output_preview"] = compact_out[:120] + " … " + compact_out[-90:]
+                truncated.append("output")
+            else:
+                entry["output_preview"] = compact_out
+        if entry["summary"].startswith('Ran "') or "pwsh.exe" in entry["summary"].lower():
+            entry["summary"] = f"Ran {clean_cmd[:110]}"
+    elif kind == "file_change":
+        files: list[dict[str, Any]] = []
+        for ch in (payload.get("changes") or [])[:12]:
+            files.append(
+                {
+                    "path": str(ch.get("path") or "").replace("\\", "/"),
+                    "kind": str(ch.get("kind") or "update"),
+                    "added": int(ch.get("added") or 0),
+                    "removed": int(ch.get("removed") or 0),
+                }
+            )
+        entry["files"] = files
+        total_changes = len(payload.get("changes") or [])
+        if total_changes > 12:
+            entry["files_more"] = total_changes - 12
+        truncated.append("diffs")
+    elif kind == "message":
+        txt = str(payload.get("text") or "").strip()
+        if len(txt) > 320:
+            entry["text_preview"] = txt[:320] + "…"
+            truncated.append("text")
+        elif txt:
+            entry["text_preview"] = txt
+    elif kind == "reasoning":
+        parts = [str(x).strip() for x in (payload.get("summary") or []) if str(x).strip()]
+        if not parts:
+            parts = [str(x).strip() for x in (payload.get("content") or []) if str(x).strip()]
+        joined = " ".join(" ".join(parts).split())
+        if len(joined) > 220:
+            entry["reasoning_preview"] = joined[:220] + "…"
+            truncated.append("reasoning")
+        elif joined:
+            entry["reasoning_preview"] = joined
+    elif kind == "stage_prompt":
+        prompt_txt = str(payload.get("prompt") or "").strip()
+        if payload.get("model"):
+            entry["model"] = payload.get("model")
+        if payload.get("effort"):
+            entry["effort"] = payload.get("effort")
+        if len(prompt_txt) > 220:
+            entry["prompt_preview"] = " ".join(prompt_txt[:220].split()) + "…"
+            truncated.append("prompt")
+        elif prompt_txt:
+            entry["prompt_preview"] = " ".join(prompt_txt.split())
+    elif kind == "error":
+        entry["message"] = str(payload.get("message") or event.get("summary") or "")[:240]
+    elif kind == "web_search":
+        entry["query"] = str(payload.get("query") or event.get("summary") or "")[:180]
+    elif kind == "receipt":
+        entry["turn_status"] = payload.get("turn_status")
+        entry["files_count"] = len(payload.get("files_touched") or [])
+        entry["commands_total"] = int(payload.get("commands_total") or 0)
+        entry["failed_commands"] = len(payload.get("failed_commands") or [])
+        entry["duration_ms"] = payload.get("duration_ms")
+    elif kind == "review":
+        entry["score"] = payload.get("score")
+        entry["verdict"] = payload.get("verdict")
+        entry["note"] = str(payload.get("note") or "")[:180]
+
+    if truncated:
+        entry["truncated_fields"] = truncated
+    return entry
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
@@ -231,6 +396,38 @@ class TraceStore:
     def events_path(self, run_id: str) -> Path:
         return self.run_dir(run_id) / "events.jsonl"
 
+    def transcript_path(self, run_id: str) -> Path:
+        return self.run_dir(run_id) / "transcript.jsonl"
+
+    def ensure_transcript(self, run_id: str) -> Path:
+        """Ensure compact 1-line-per-step transcript.jsonl exists and matches events.jsonl."""
+        tp = self.transcript_path(run_id)
+        ep = self.events_path(run_id)
+        if not ep.is_file():
+            return tp
+        try:
+            events = self._get_all_events_cached(run_id)
+            if not events:
+                return tp
+            needs_rebuild = not tp.is_file()
+            if not needs_rebuild:
+                try:
+                    existing_lines = sum(1 for ln in tp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+                    if existing_lines < len(events):
+                        needs_rebuild = True
+                except OSError:
+                    needs_rebuild = True
+            if needs_rebuild:
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tmp = tp.with_suffix(".jsonl.tmp")
+                with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                    for ev in events:
+                        fh.write(json.dumps(format_transcript_entry(ev), ensure_ascii=False) + "\n")
+                os.replace(tmp, tp)
+        except Exception:
+            pass
+        return tp
+
     def diffs_dir(self, run_id: str, stage_id: str, round_num: int) -> Path:
         safe_stage = re.sub(r"[^A-Za-z0-9._-]+", "_", stage_id or "stage")
         return self.run_dir(run_id) / "diffs" / f"{safe_stage}_r{round_num}"
@@ -415,6 +612,12 @@ class TraceStore:
             ep.parent.mkdir(parents=True, exist_ok=True)
             with open(ep, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+            tp = self.transcript_path(run_id)
+            try:
+                with open(tp, "a", encoding="utf-8", newline="\n") as tfh:
+                    tfh.write(json.dumps(format_transcript_entry(event), ensure_ascii=False) + "\n")
+            except OSError:
+                pass
             cached = self._events_cache.get(run_id)
             if cached is not None:
                 cached.append(event)
@@ -957,11 +1160,12 @@ class TraceStore:
                 cmd_status = str(p.get("status") or ev.get("status") or "")
                 if (exit_code is not None and exit_code != 0) or cmd_status in ("failed", "declined"):
                     out_clean = strip_ansi(str(p.get("output") or "")).strip()
-                    tail = out_clean[-320:] if len(out_clean) > 320 else out_clean
+                    tail = out_clean[-280:] if len(out_clean) > 280 else out_clean
                     failed_commands.append(
                         {
                             "event_id": ev["event_id"],
-                            "command": str(p.get("command") or "")[:240],
+                            "step": int(ev.get("seq") or 0),
+                            "command": clean_command_display(str(p.get("command") or ""))[:180],
                             "exit_code": exit_code,
                             "status": cmd_status,
                             "duration_ms": p.get("duration_ms"),
@@ -969,20 +1173,20 @@ class TraceStore:
                         }
                     )
 
-        # 3. Deterministic suspicious-keyword scan across command outputs, errors, messages, diffs
+        # 3. High-signal suspicious-keyword scan (NO false positives on read-only file reads or normal code!)
         suspicious_clues: list[dict[str, Any]] = []
         seen_clue_keys: set[tuple[str, str]] = set()
 
-        def scan_text(ev_id: str, ev_kind: str, text: str) -> None:
-            if not text:
+        def scan_text(ev_id: str, ev_seq: int, ev_kind: str, text: str, pattern: re.Pattern[str]) -> None:
+            if not text or len(suspicious_clues) >= 8:
                 return
             clean = strip_ansi(text)
-            for m in SUSPICIOUS_PATTERN.finditer(clean):
-                if len(suspicious_clues) >= 20:
+            for m in pattern.finditer(clean):
+                if len(suspicious_clues) >= 8:
                     return
-                kw = m.group(1).lower()
-                start = max(0, m.start() - 50)
-                end = min(len(clean), m.end() + 90)
+                kw = (m.group(1) if m.lastindex else m.group(0)).lower()
+                start = max(0, m.start() - 40)
+                end = min(len(clean), m.end() + 80)
                 snippet = " ".join(clean[start:end].split())
                 if BENIGN_ZERO_PATTERN.search(snippet):
                     continue
@@ -993,9 +1197,10 @@ class TraceStore:
                 suspicious_clues.append(
                     {
                         "event_id": ev_id,
+                        "step": ev_seq,
                         "kind": ev_kind,
                         "keyword": kw,
-                        "snippet": snippet[:160],
+                        "snippet": snippet[:140],
                     }
                 )
 
@@ -1008,19 +1213,26 @@ class TraceStore:
             counts_by_kind[k] = counts_by_kind.get(k, 0) + 1
             p = ev.get("payload") or {}
             ev_id = ev["event_id"]
+            ev_seq = int(ev.get("seq") or 0)
 
             if k == "error":
                 msg = str(p.get("message") or ev.get("summary") or "")
-                error_events.append({"event_id": ev_id, "message": msg[:260]})
+                error_events.append({"event_id": ev_id, "step": ev_seq, "message": msg[:220]})
             elif k == "command":
-                scan_text(ev_id, k, str(p.get("output") or ""))
+                # Only scan stdout of failed commands or verification/test/build runners;
+                # never scan exit-0 read-only commands (Get-Content/rg/cat reading source code/docs).
+                ec = p.get("exit_code")
+                raw_cmd = str(p.get("command") or "")
+                cmd_failed = (ec is not None and ec != 0) or str(p.get("status") or ev.get("status") or "") in ("failed", "declined")
+                if cmd_failed or _is_verification_command(raw_cmd):
+                    scan_text(ev_id, ev_seq, k, str(p.get("output") or ""), SUSPICIOUS_PATTERN)
             elif k == "message":
                 txt = str(p.get("text") or "")
                 if txt.strip():
                     last_agent_message = txt.strip()
-                scan_text(ev_id, k, txt)
+                scan_text(ev_id, ev_seq, k, txt, MESSAGE_BLOCKER_PATTERN)
             elif k == "file_change":
-                # Also scan added lines in diffs for TODO / placeholder / stub / fallback
+                # Only flag genuine unfinished code markers (TODO / FIXME / NotImplementedError) in added diff lines.
                 for ch in p.get("changes") or []:
                     fp = ch.get("path")
                     if fp:
@@ -1033,11 +1245,17 @@ class TraceStore:
                                 for ln in diff_res["diff"].splitlines()
                                 if ln.startswith("+") and not ln.startswith("+++")
                             )
-                            scan_text(ev_id, "diff", added_only)
+                            scan_text(ev_id, ev_seq, "diff", added_only, DIFF_TODO_PATTERN)
 
-        reply_excerpt = last_agent_message[:600]
-        if len(last_agent_message) > 600:
+        reply_excerpt = last_agent_message[:500]
+        if len(last_agent_message) > 500:
             reply_excerpt += "…"
+
+        step_start = int(events[0].get("seq") or 1) if events else 0
+        step_end = int(events[-1].get("seq") or step_start) if events else 0
+        step_range = f"{step_start}..{step_end}" if step_start and step_end else "-"
+        tpath = self.ensure_transcript(run_id)
+        epath = self.events_path(run_id)
 
         receipt = {
             "run_id": run_id,
@@ -1047,6 +1265,11 @@ class TraceStore:
             "duration_ms": duration_ms,
             "token_usage": token_usage or {},
             "events_count": len(events),
+            "step_start": step_start,
+            "step_end": step_end,
+            "step_range": step_range,
+            "transcript_path": str(tpath),
+            "events_path": str(epath),
             "counts_by_kind": counts_by_kind,
             "files_touched": files_touched,
             "empty_files": empty_files,
@@ -1057,8 +1280,10 @@ class TraceStore:
             "suspicious_clues": suspicious_clues,
             "codex_reply_excerpt": reply_excerpt,
             "search_hint": (
-                f"Recorded {len(events)} events in {stage_id} round {round_num}. "
-                f"Use forge_search_trace / forge_read_trace to drill down into any event_id or file diff."
+                f"Steps {step_range}: inspect directly via read_file(Path=\"{tpath}\", StartLine={step_start}, EndLine={step_end}); "
+                f"when truncated_fields is present, read that exact line in events.jsonl or diffs/."
+                if step_start
+                else f"Transcript: {tpath}"
             ),
         }
         return receipt
