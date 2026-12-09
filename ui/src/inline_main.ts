@@ -9,7 +9,7 @@
 import type { RunMeta } from "./types";
 
 const PROTOCOL_VERSION = "2026-01-26";
-const APP_VERSION = "0.1.12";
+const APP_VERSION = "0.1.13";
 
 const MS = (d: string, size = 14, cls = "ag-ico") =>
   `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -204,7 +204,8 @@ class CodexInlineJumper {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.root.innerHTML = `<div class="ag-inline-surface" id="ag-inline-surface"></div>`;
+    // Paint a 32px native-height row immediately on frame 1 (zero blank 0px flash)
+    this.root.innerHTML = `<div class="ag-inline-surface" id="ag-inline-surface"><div class="ag-inline-row-wrap"><button type="button" class="ag-inline-head" id="ag-inline-head-btn">${ICO.subagent(13)}<span class="ag-inline-title">Codex Subagent</span>${ICO.openInNew(13)}</button><span class="ag-inline-hint" id="ag-inline-hint"></span></div></div>`;
 
     this.client.onHostContext = (ctx) => this.applyHostContext(ctx);
 
@@ -266,7 +267,12 @@ class CodexInlineJumper {
     if (!ctx || typeof ctx !== "object") return;
     if (ctx.locale) this.hostLocale = String(ctx.locale);
     const hostCid = String(
-      ctx.conversationId || ctx.conversation_id || ctx["com.google.antigravity/conversationId"] || ""
+      ctx.conversationId ||
+        ctx.conversation_id ||
+        ctx["com.google.antigravity/conversationId"] ||
+        ctx.threadId ||
+        ctx.chatId ||
+        ""
     ).trim();
     if (hostCid) this.conversationId = hostCid;
     if (ctx.theme) {

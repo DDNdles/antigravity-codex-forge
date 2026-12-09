@@ -698,6 +698,7 @@ class CodexForgeApp {
 
   // Long-poll & clock timers
   private pollTimer: number | null = null;
+  private initialPollTimer: number | null = null;
   private pollInFlight = false;
   private pollEpoch = 0;
   private clockTimer: number | null = null;
@@ -705,14 +706,21 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.12" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.13" }, {});
     this.setupSdkHandlers();
   }
 
   private setupSdkHandlers(): void {
     this.app.ontoolinput = ({ arguments: args }) => {
+      if (this.initialPollTimer !== null) {
+        window.clearTimeout(this.initialPollTimer);
+        this.initialPollTimer = null;
+      }
       if (args && typeof args === "object") {
         const a = args as Record<string, any>;
+        if (typeof a.conversation_id === "string" && a.conversation_id.trim()) {
+          this.conversationId = a.conversation_id.trim();
+        }
         if (typeof a.stage_id === "string" && a.stage_id.trim()) {
           this.inlineStageId = a.stage_id.trim();
         }
@@ -733,6 +741,10 @@ class CodexForgeApp {
     };
 
     this.app.ontoolresult = (result) => {
+      if (this.initialPollTimer !== null) {
+        window.clearTimeout(this.initialPollTimer);
+        this.initialPollTimer = null;
+      }
       const sc = extractStructured(result);
       if (!sc) return;
 
@@ -755,6 +767,9 @@ class CodexForgeApp {
       if (typeof sc.run_id === "string" && sc.run_id) {
         this.forceEmptyNewChat = false;
         if (sc.run_id !== this.activeRunId) this.resetRunBuffer(sc.run_id);
+      } else if (sc.view_mode === "panel" && sc.has_run === false) {
+        this.resetRunBuffer("");
+        this.run = null;
       }
       if (typeof sc.conversation_id === "string" && sc.conversation_id.trim()) {
         this.conversationId = sc.conversation_id.trim();
@@ -765,6 +780,8 @@ class CodexForgeApp {
         if (!this.conversationId && typeof this.run.conversation_id === "string" && this.run.conversation_id.trim()) {
           this.conversationId = this.run.conversation_id.trim();
         }
+      } else if (sc.view_mode === "panel" && "run" in sc && !sc.run) {
+        this.run = null;
       }
       if (Array.isArray(sc.runs)) this.runs = sc.runs;
       if (Array.isArray(sc.projects)) this.antigravityProjects = sc.projects;
@@ -825,10 +842,22 @@ class CodexForgeApp {
       this.hostLocale = String(ctx.locale);
     }
     const hostCid = String(
-      ctx.conversationId || ctx.conversation_id || ctx["com.google.antigravity/conversationId"] || ""
+      ctx.conversationId ||
+        ctx.conversation_id ||
+        ctx["com.google.antigravity/conversationId"] ||
+        ctx.threadId ||
+        ctx.chatId ||
+        ""
     ).trim();
-    if (hostCid) {
+    if (hostCid && hostCid !== this.conversationId) {
+      const prevCid = this.conversationId;
       this.conversationId = hostCid;
+      if (this.mode === "panel" && this.receivedInitialState && prevCid.startsWith("panel-")) {
+        this.resetRunBuffer("");
+        this.run = null;
+        this.runs = [];
+        void this.pollNow(true, 0);
+      }
     }
     if (ctx.containerDimensions?.maxHeight && !this.explicitPanelMode) {
       this.setMode("inline");
@@ -869,7 +898,17 @@ class CodexForgeApp {
         this.render();
       } else {
         this.render();
-        await this.pollNow(true, 0);
+        if (!this.conversationId && !this.activeRunId && !this.isGlobalSurface) {
+          // Brief 60ms grace so forge_open_panel's tool-result wins without a redundant unscoped poll
+          this.initialPollTimer = window.setTimeout(() => {
+            this.initialPollTimer = null;
+            if (!this.receivedInitialState) {
+              void this.pollNow(true, 0);
+            }
+          }, 60);
+        } else {
+          await this.pollNow(true, 0);
+        }
       }
     }
     this.startClockLoop();
@@ -963,6 +1002,7 @@ class CodexForgeApp {
           wait_ms: this.forceEmptyNewChat ? 0 : waitMs,
           include_runs: needRuns,
           lite: this.mode === "inline",
+          strict_panel_scope: this.mode === "panel",
         },
       });
       if (epoch !== this.pollEpoch) return;
@@ -1019,6 +1059,9 @@ class CodexForgeApp {
       return;
     }
     if (!data.has_run || !data.run) {
+      if (this.activeRunId || this.events.length > 0) {
+        this.resetRunBuffer("");
+      }
       this.run = null;
       this.liveItems = [];
       this.pendingApprovals = [];
@@ -1584,12 +1627,14 @@ class CodexForgeApp {
         return;
       }
 
-      const promptExpBtn = target.closest<HTMLElement>("[data-toggle-prompt]");
-      if (promptExpBtn) {
-        const body = promptExpBtn.parentElement?.querySelector<HTMLElement>(".ag-user-text");
-        if (body) {
-          const clamped = body.classList.toggle("ag-user-text-clamped");
-          promptExpBtn.textContent = clamped ? "Show full prompt" : "Show less";
+      const promptBubble = target.closest<HTMLElement>("[data-toggle-prompt]");
+      if (promptBubble && !target.closest("button, a")) {
+        const sel = window.getSelection?.()?.toString() || "";
+        if (!sel) {
+          const body = promptBubble.querySelector<HTMLElement>(".ag-user-text");
+          if (body) {
+            body.classList.toggle("is-collapsed");
+          }
         }
         return;
       }
@@ -2518,18 +2563,34 @@ class CodexForgeApp {
     const win = winRaw > 0 ? winRaw : 200000;
     const rawUsed = Number(tu.context_used_tokens ?? tu.total_tokens ?? 0);
     const isLegacyTotal = tu.source !== "last" && rawUsed > win;
+    const cumulativeTotal = Math.max(
+      0,
+      Number(tu.cumulative_total_tokens || (isLegacyTotal ? rawUsed : 0))
+    );
+    if (isLegacyTotal) {
+      // Legacy run persisted cumulative session totals without per-turn `last`:
+      // never falsely clamp to 100% full context.
+      return {
+        used: 0,
+        win,
+        cached: 0,
+        active: 0,
+        free: win,
+        pct: 0,
+        ratio: 0,
+        cumulativeTotal,
+        isLegacyTotal: true,
+      };
+    }
     const used = Math.max(0, rawUsed);
     const clampedUsed = Math.min(used, win);
     const rawCached = Math.max(0, Number(tu.cached_input_tokens || 0));
-    const cached = isLegacyTotal
-      ? Math.min(clampedUsed, Math.round((rawCached / Math.max(1, used)) * clampedUsed))
-      : Math.min(clampedUsed, rawCached);
+    const cached = Math.min(clampedUsed, rawCached);
     const active = Math.max(0, clampedUsed - cached);
     const free = Math.max(0, win - clampedUsed);
     const ratio = win > 0 ? Math.max(0, Math.min(1, clampedUsed / win)) : 0;
     const pct = Math.min(100, Math.round(ratio * 100));
-    const cumulativeTotal = Math.max(0, Number(tu.cumulative_total_tokens || 0));
-    return { used, win, cached, active, free, pct, ratio, cumulativeTotal, isLegacyTotal };
+    return { used, win, cached, active, free, pct, ratio, cumulativeTotal, isLegacyTotal: false };
   }
 
   /** Native "Context Window" popover (+ Codex Subscription Usage when available). */
@@ -2537,16 +2598,21 @@ class CodexForgeApp {
     const m = this.getContextWindowMetrics();
     const segPct = (n: number) => (m.win > 0 ? Math.min(100, (n / m.win) * 100).toFixed(2) : "0");
     const tok = (n: number) => formatTokens(n) || "0";
-    const usedDisplay = m.isLegacyTotal ? Math.min(m.used, m.win) : m.used;
-    const noteText =
-      m.cumulativeTotal > usedDisplay
+    const usedDisplay = m.used;
+    const pctLabel = m.isLegacyTotal ? "—% used" : `${m.pct}% used`;
+    const tokensLabel = m.isLegacyTotal
+      ? `— of ${tok(m.win)} tokens`
+      : `${tok(usedDisplay)} of ${tok(m.win)} tokens`;
+    const noteText = m.isLegacyTotal
+      ? `Session total: ${tok(m.cumulativeTotal)} tokens · Per-turn context unavailable for legacy run.`
+      : m.cumulativeTotal > usedDisplay
         ? `Session total: ${tok(m.cumulativeTotal)} tokens · Context reflects latest turn.`
         : "Counts reflect the latest Codex turn's context window.";
     return `
       <div class="ag-popover is-right ag-ctx-pop" role="dialog" aria-label="Context window">
         <div class="ag-ctx-section">
           <div class="ag-ctx-title">Context Window</div>
-          <div class="ag-ctx-row"><span>${m.pct}% used</span><span class="ag-ctx-tokens">${tok(usedDisplay)} of ${tok(m.win)} tokens</span></div>
+          <div class="ag-ctx-row"><span>${pctLabel}</span><span class="ag-ctx-tokens">${tokensLabel}</span></div>
           <div class="ag-ctx-bar">
             <div style="width:${segPct(m.cached)}%;background:color-mix(in srgb, var(--ag-fg) 70%, transparent)"></div>
             <div style="width:${segPct(m.active)}%;background:color-mix(in srgb, var(--ag-fg) 40%, transparent)"></div>
@@ -3065,9 +3131,9 @@ class CodexForgeApp {
         promptSlot.dataset.sig = sig;
         const isSteer = p.kind === "steer";
         const text = String(isSteer ? p.payload?.message || p.summary : p.payload?.prompt || "").trim();
-        const isLong = text.length > 260 || text.split("\n").length > 4;
+        const isLong = text.length > 320 || text.split("\n").length > 6;
         const relTime = formatRelativeTime(p.tsMs, this.serverOffsetMs);
-        promptSlot.innerHTML = `<div class="ag-user-turn" data-raw-text="${escapeHtml(text)}"><div class="ag-user-bubble ${isSteer ? "is-steer" : ""}"><div class="ag-user-inner">${isSteer ? `<div class="ag-user-tag">Steer</div>` : ""}<div class="ag-user-text ${isLong ? "ag-user-text-clamped" : ""}">${escapeHtml(text)}</div>${isLong ? `<button type="button" class="ag-user-expand-btn" data-toggle-prompt="1">Show full prompt</button>` : ""}</div></div><div class="ag-user-foot">${relTime ? `<span>${escapeHtml(relTime)}</span>` : ""}<button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy prompt">${icons.copy(12)}</button></div></div>`;
+        promptSlot.innerHTML = `<div class="ag-user-turn" data-raw-text="${escapeHtml(text)}"><div class="ag-user-bubble ${isSteer ? "is-steer" : ""} ${isLong ? "is-collapsible" : ""}" ${isLong ? 'data-toggle-prompt="1"' : ""}><div class="ag-user-inner">${isSteer ? `<div class="ag-user-tag">Steer</div>` : ""}<div class="ag-user-text ${isLong ? "is-collapsed" : ""}">${escapeHtml(text)}</div></div></div><div class="ag-user-foot">${relTime ? `<span>${escapeHtml(relTime)}</span>` : ""}<button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy prompt">${icons.copy(12)}</button></div></div>`;
       }
     } else if (turn.prompt && compactInline) {
       const p = turn.prompt;
@@ -3236,12 +3302,16 @@ class CodexForgeApp {
       if (!ch.dataset.msgKey || !keptMsgs.has(ch.dataset.msgKey)) ch.remove();
     }
 
-    // 4. Footer: Only surface receipt inline if critical file/turn anomalies exist (keep clean like native Antigravity!)
+    // 4. Footer: Only surface receipt inline if genuine deliverable/turn anomalies exist (keep clean like native Antigravity!)
     const footerItems: Array<{ key: string; html: string }> = [];
     if (turn.receipt) {
       const r = turn.receipt.payload || {};
-      const emptyFiles: string[] = r.empty_files || [];
-      const missingFiles: string[] = r.missing_files || [];
+      const isTempDot = (fp: string) => {
+        const base = basename(String(fp || "")).toLowerCase();
+        return /^(\.|tmp_|_tmp)/.test(base) && /\.(py|js|mjs|ps1|sh|tmp|bak)$/.test(base);
+      };
+      const emptyFiles: string[] = (r.empty_files || []).filter((fp: string) => !isTempDot(fp));
+      const missingFiles: string[] = (r.missing_files || []).filter((fp: string) => !isTempDot(fp));
       const criticalWarn = emptyFiles.length > 0 || missingFiles.length > 0 || r.turn_status === "failed";
       if (criticalWarn) {
         footerItems.push({ key: turn.receipt.key, html: this.renderReceiptHtml(turn.receipt, true) });
@@ -3681,14 +3751,41 @@ class CodexForgeApp {
 
   private renderReceiptHtml(st: UnifiedStep, hasWarn: boolean): string {
     const r = st.payload || {};
-    const files: any[] = r.files_touched || [];
+    const rawFiles: any[] = r.files_touched || [];
     const failedCmds: any[] = r.failed_commands || [];
     const clues: any[] = r.suspicious_clues || [];
-    const isOpen = this.openMap.get(st.key) ?? hasWarn;
+    const cwdNorm = String(this.run?.cwd || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const isTempDot = (fp: string) => {
+      const base = basename(String(fp || "")).toLowerCase();
+      return /^(\.|tmp_|_tmp)/.test(base) && /\.(py|js|mjs|ps1|sh|tmp|bak)$/.test(base);
+    };
+
+    // Deduplicate legacy abs+rel duplicate entries and display clean cwd-relative paths
+    const dedupMap = new Map<string, any>();
+    for (const f of rawFiles) {
+      const rawPath = String(f.path || "");
+      const absNorm = String(f.abs_path || rawPath).replace(/\\/g, "/");
+      let disp = rawPath.replace(/\\/g, "/");
+      if (cwdNorm && absNorm.toLowerCase().startsWith(cwdNorm + "/")) {
+        disp = absNorm.slice(cwdNorm.length + 1);
+      } else if (cwdNorm && disp.toLowerCase().startsWith(cwdNorm + "/")) {
+        disp = disp.slice(cwdNorm.length + 1);
+      }
+      const key = absNorm.toLowerCase();
+      const anomaly = f.anomaly === "missing_on_disk" && isTempDot(disp) ? null : f.anomaly;
+      const kind = f.anomaly === "missing_on_disk" && isTempDot(disp) ? "delete" : f.kind;
+      const prev = dedupMap.get(key);
+      if (!prev || (disp.length < String(prev.path || "").length)) {
+        dedupMap.set(key, { ...f, path: disp, kind, anomaly });
+      }
+    }
+    const files = Array.from(dedupMap.values());
+    const realMissingCount = files.filter((f) => f.anomaly === "missing_on_disk" || f.anomaly === "empty_0B").length;
+    const isOpen = this.openMap.get(st.key) ?? (r.turn_status === "failed");
 
     const filesHtml = files
       .map((f) => {
-        const sz = f.size_bytes != null ? `${f.size_bytes} B` : "n/a";
+        const sz = f.size_bytes != null ? `${f.size_bytes} B` : f.kind === "delete" ? "removed" : "n/a";
         const flag = f.anomaly ? `<span class="ag-exit-badge">${escapeHtml(f.anomaly)}</span>` : "";
         return `<div style="display:flex;align-items:center;gap:6px;font-family:var(--ag-font-mono);font-size:11.5px;">
           ${fileTypeIcon(String(f.path || ""))}
@@ -3711,7 +3808,7 @@ class CodexForgeApp {
       .join("");
 
     const label = hasWarn
-      ? `Verification · ${failedCmds.length} failed, ${clues.length} clues`
+      ? `Verification · ${realMissingCount > 0 ? `${realMissingCount} file anomaly` : `${failedCmds.length} non-zero cmd`}`
       : `Verified · ${files.length} files, ${r.commands_total || 0} cmds`;
 
     return `
@@ -3730,7 +3827,7 @@ class CodexForgeApp {
                   ? `<div><div class="ag-receipt-section-title" style="color:var(--ag-err)">Non-Zero Exit Commands</div>${failedCmds
                       .map(
                         (fc) =>
-                          `<div style="font-family:var(--ag-font-mono);font-size:11.5px;color:var(--ag-err)">[${escapeHtml(fc.event_id)}] exit ${fc.exit_code}: ${escapeHtml(fc.command)}</div>`
+                          `<div style="font-family:var(--ag-font-mono);font-size:11.5px;color:var(--ag-err)">[${escapeHtml(fc.event_id)}] exit ${fc.exit_code}: ${escapeHtml(extractCleanCommand({ command: fc.command }))}</div>`
                       )
                       .join("")}</div>`
                   : ""
@@ -3813,15 +3910,19 @@ class CodexForgeApp {
 
     // Context Window Circular Progress Ring (per-turn context occupancy)
     const ctxM = this.getContextWindowMetrics();
-    const ringWarn = ctxM.pct >= 80 && ctxM.pct < 95;
-    const ringErr = ctxM.pct >= 95;
+    const ringWarn = !ctxM.isLegacyTotal && ctxM.pct >= 80 && ctxM.pct < 95;
+    const ringErr = !ctxM.isLegacyTotal && ctxM.pct >= 95;
     ctxRing.classList.toggle("is-warning", ringWarn);
     ctxRing.classList.toggle("is-error", ringErr);
-    const tokUsed = formatTokens(ctxM.isLegacyTotal ? Math.min(ctxM.used, ctxM.win) : ctxM.used) || "0";
+    const tokUsed = formatTokens(ctxM.used) || "0";
     const tokWin = formatTokens(ctxM.win) || "200k";
     ctxRing.setAttribute(
       "title",
-      ctxM.used > 0 ? `Context window: ${ctxM.pct}% used (${tokUsed} / ${tokWin})` : "Context window"
+      ctxM.isLegacyTotal
+        ? `Context window (legacy session · ${formatTokens(ctxM.cumulativeTotal) || "0"} total tokens)`
+        : ctxM.used > 0
+          ? `Context window: ${ctxM.pct}% used (${tokUsed} / ${tokWin})`
+          : "Context window"
     );
     const ringSig = `${ctxM.pct}|${ctxM.used}`;
     if (ctxRing.dataset.sig !== ringSig) {

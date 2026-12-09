@@ -1056,6 +1056,8 @@ class CodexForgeTests(unittest.TestCase):
         self.assertEqual(st_b["focused_run_id"], "")
 
         # 5. Parent conversation archived -> bound Codex runs auto-archive & cannot be opened; Conv B unaffected
+        if self.manager._archive_sync_thread is not None and self.manager._archive_sync_thread.is_alive():
+            self.manager._archive_sync_thread.join(timeout=2.0)
         archived_map["conv-A"] = True
         changed = self.manager.sync_archive_states(force=True)
         self.assertTrue(changed.get(r_a1["run_id"]))
@@ -1205,6 +1207,146 @@ class CodexForgeTests(unittest.TestCase):
         err_events2 = [e for e in self.store.load_events(rid) if e["kind"] == "error"]
         self.assertEqual(len(err_events2), 1)
         self.assertFalse(err_events2[0]["payload"]["will_retry"])
+
+    def test_v0113_strict_panel_scope_async_archive_receipt_dedup_and_rollout_backfill(self) -> None:
+        """Verify v0.1.13 fixes:
+        1. Unscoped panel `forge_app_state` never leaks other conversations' runs.
+        2. `sync_archive_states(force=False)` never blocks `get_app_state` on slow HTTP.
+        3. `build_verification_receipt` deduplicates abs/rel paths and ignores cleaned temp scripts.
+        4. Legacy cumulative `token_usage` self-heals from local Codex rollout JSONL.
+        """
+        # 1. Slow archive query must NEVER block get_app_state
+        def _slow_archive(_cid: str) -> Optional[bool]:
+            time.sleep(0.8)
+            return False
+
+        self.manager.set_archive_query_fn(_slow_archive)
+        r_other = self.manager.create_run(title="Other Conv", cwd=str(self.work_dir), conversation_id="conv-other")
+        mcp = CodexForgeMcpServer(self.manager, ROOT / "ui" / "dist" / "app.html")
+
+        t0 = time.perf_counter()
+        resp = mcp.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 801,
+                "method": "tools/call",
+                "params": {
+                    "name": "forge_app_state",
+                    "arguments": {"run_id": "", "include_runs": True, "lite": False},
+                },
+            }
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        sc = resp["result"]["structuredContent"]
+        self.assertLess(elapsed_ms, 400.0, f"get_app_state blocked on archive sync ({elapsed_ms:.1f}ms)")
+        self.assertFalse(sc["has_run"])
+        self.assertEqual(sc["runs"], [])
+        self.assertTrue(sc["conversation_id"].startswith("panel-"))
+
+        # 2. Receipt deduplicates abs + rel paths and marks cleaned temp dot-scripts as deleted (no false missing_on_disk)
+        pkg_file = self.work_dir / "pkg" / "index.json"
+        pkg_file.parent.mkdir(parents=True, exist_ok=True)
+        pkg_file.write_text('{"ok": true}\n', encoding="utf-8")
+        rid = r_other["run_id"]
+        self.store.save_diffs(
+            rid,
+            "stage-1",
+            1,
+            [
+                {"path": "pkg/index.json", "kind": "update", "added": 1, "removed": 0, "diff": "+{}\n"},
+                {"path": "pkg/.stage4-art.py", "kind": "add", "added": 10, "removed": 0, "diff": "+print(1)\n"},
+            ],
+        )
+        self.store.append_event(
+            rid,
+            "stage-1",
+            1,
+            "file_change",
+            "Edited 2 files",
+            {
+                "changes": [
+                    {"path": str(pkg_file.resolve()), "kind": "update", "added": 1, "removed": 0},
+                    {"path": str((self.work_dir / "pkg" / ".stage4-art.py").resolve()), "kind": "add", "added": 10, "removed": 0},
+                ]
+            },
+        )
+        self.store.append_event(
+            rid,
+            "stage-1",
+            1,
+            "command",
+            "Ran Remove-Item pkg/.stage4-art.py",
+            {"command": "Remove-Item pkg/.stage4-art.py", "exit_code": 0, "output": ""},
+        )
+        receipt = self.store.build_verification_receipt(rid, "stage-1", 1, str(self.work_dir))
+        paths = [f["path"] for f in receipt["files_touched"]]
+        self.assertEqual(paths, ["pkg/.stage4-art.py", "pkg/index.json"])
+        self.assertEqual(receipt["missing_files"], [])
+        by_path = {f["path"]: f for f in receipt["files_touched"]}
+        self.assertEqual(by_path["pkg/.stage4-art.py"]["kind"], "delete")
+        self.assertIsNone(by_path["pkg/.stage4-art.py"]["anomaly"])
+
+        # 3. Legacy cumulative token_usage backfills accurate per-turn `last` from local Codex rollout JSONL
+        fake_codex_home = Path(self.tmp.name) / "fake_codex_home"
+        rollout_dir = fake_codex_home / "sessions" / "2026" / "12" / "08"
+        rollout_dir.mkdir(parents=True, exist_ok=True)
+        fake_tid = "01a2562d-test-backfill-0001"
+        rollout_file = rollout_dir / f"rollout-2026-12-08T23-02-05-{fake_tid}.jsonl"
+        rollout_file.write_text(
+            json.dumps(
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 24000000,
+                                "cached_input_tokens": 19000000,
+                                "output_tokens": 200000,
+                                "reasoning_output_tokens": 70000,
+                                "total_tokens": 24200000,
+                            },
+                            "last_token_usage": {
+                                "input_tokens": 120000,
+                                "cached_input_tokens": 90000,
+                                "output_tokens": 400,
+                                "reasoning_output_tokens": 0,
+                                "total_tokens": 120400,
+                            },
+                            "model_context_window": 380000,
+                        },
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.store.update_meta(
+            rid,
+            lambda m: (
+                m.__setitem__("thread_id", fake_tid),
+                m.__setitem__(
+                    "token_usage",
+                    {"input_tokens": 24000000, "output_tokens": 200000, "total_tokens": 24200000, "context_window": 380000},
+                ),
+            ),
+        )
+        old_home = os.environ.get("CODEX_HOME")
+        os.environ["CODEX_HOME"] = str(fake_codex_home)
+        try:
+            self.manager._rollout_backfill_checked.discard(rid)
+            st_healed = self.manager.get_app_state(run_id=rid, conversation_id="conv-other")
+            tu_healed = st_healed["run"]["token_usage"]
+            self.assertEqual(tu_healed["source"], "last")
+            self.assertEqual(tu_healed["context_used_tokens"], 120400)
+            self.assertEqual(tu_healed["cached_input_tokens"], 90000)
+            self.assertEqual(tu_healed["context_window"], 380000)
+            self.assertEqual(tu_healed["cumulative_total_tokens"], 24200000)
+        finally:
+            if old_home is None:
+                os.environ.pop("CODEX_HOME", None)
+            else:
+                os.environ["CODEX_HOME"] = old_home
 
 
 if __name__ == "__main__":

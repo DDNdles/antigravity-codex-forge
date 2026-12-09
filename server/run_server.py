@@ -130,6 +130,19 @@ class CodexForgeMcpServer:
         self._tool_defs = self._build_tool_definitions()
         if hasattr(self.manager, "set_settings_changed_handler"):
             self.manager.set_settings_changed_handler(self._on_settings_changed)
+        # Pre-warm HTML bundles into RAM in background so first resources/read is 0ms
+        threading.Thread(
+            target=self._prewarm_html_cache,
+            name="codex-forge-html-cache",
+            daemon=True,
+        ).start()
+
+    def _prewarm_html_cache(self) -> None:
+        try:
+            self._load_inline_html()
+            self._load_ui_html()
+        except Exception:
+            pass
 
     def set_notification_sender(self, sender: Optional[Any]) -> None:
         self._notification_sender = sender
@@ -517,6 +530,7 @@ class CodexForgeMcpServer:
                         "wait_ms": {"type": "integer", "default": 0},
                         "include_runs": {"type": "boolean", "default": False},
                         "lite": {"type": "boolean", "default": False},
+                        "strict_panel_scope": {"type": "boolean", "default": True},
                     },
                 },
                 "_meta": APP_ONLY_META,
@@ -1018,14 +1032,19 @@ class CodexForgeMcpServer:
 
         # --- App-only tools ---
         if name == "forge_app_state":
+            is_lite = bool(args.get("lite", False))
+            req_rid = str(args.get("run_id") or "").strip()
+            strict_default = (not is_lite) and (not req_rid) and (not cid)
+            strict_scope = bool(args.get("strict_panel_scope", strict_default))
             state = self.manager.get_app_state(
-                run_id=str(args.get("run_id") or ""),
+                run_id=req_rid,
                 since_seq=int(args.get("since_seq") or 0),
                 include_runs=bool(args.get("include_runs", False)),
                 since_stream_seq=int(args.get("since_stream_seq") or 0),
                 wait_ms=int(args.get("wait_ms") or 0),
-                lite=bool(args.get("lite", False)),
+                lite=is_lite,
                 conversation_id=cid,
+                strict_panel_scope=strict_scope,
             )
             return {
                 "content": [{"type": "text", "text": "ok"}],

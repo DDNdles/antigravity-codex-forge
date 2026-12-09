@@ -672,7 +672,12 @@ class RunManager:
         self._focused_by_conv: dict[str, tuple[str, int]] = {}
         self._panel_seen_by_conv: dict[str, int] = {}
         self._archive_sync_ts: float = 0.0
+        self._archive_sync_inflight: bool = False
+        self._archive_sync_thread: Optional[threading.Thread] = None
+        self._archive_sync_op_lock = threading.Lock()
         self._archive_query_fn: Optional[Any] = None
+        self._rollout_backfill_checked: set[str] = set()
+        self._closed: bool = False
         self._user_prefs: dict[str, Optional[str]] = {
             "model": None,
             "reasoning_effort": None,
@@ -1073,33 +1078,74 @@ class RunManager:
         conversation_id: Optional[str] = None,
         force: bool = False,
     ) -> dict[str, bool]:
-        """Synchronize `archived` status for runs whose parent Antigravity conversation was archived/deleted."""
+        """Synchronize `archived` status for runs whose parent Antigravity conversation was archived/deleted.
+
+        When `force=False`, runs asynchronously on a background daemon thread so panel boot,
+        `forge_open_panel`, `forge_app_state`, and inline cards NEVER block on HTTP round-trips.
+        """
         now_t = time.monotonic()
         with self._lock:
-            if not force and (now_t - self._archive_sync_ts) < 8.0:
+            if self._closed:
                 return {}
-            self._archive_sync_ts = now_t
             qfn = self._archive_query_fn
+            if not force:
+                if self._archive_sync_inflight or (now_t - self._archive_sync_ts) < 12.0:
+                    return {}
+                if qfn is None and not (
+                    os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+                    and os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+                ):
+                    self._archive_sync_ts = now_t
+                    return {}
+                self._archive_sync_ts = now_t
+                self._archive_sync_inflight = True
+            else:
+                self._archive_sync_ts = now_t
 
         cids: Optional[set[str]] = None
         if conversation_id and is_real_conversation_id(conversation_id):
             cids = {conversation_id.strip()}
-        changed = sync_runs_archive_on_disk(
-            self.store.data_dir,
-            conversation_ids=cids,
-            query_fn=qfn or query_conversation_archived,
-        )
-        for rid, became_archived in changed.items():
-            if became_archived:
-                with self._lock:
-                    active = self._active_turns.get(rid)
-                if active is not None and not active.done:
-                    try:
-                        self.steer(rid, action="interrupt", message="Parent conversation archived", source="system")
-                    except Exception:
-                        pass
-            self.store.notify_focus_change()
-        return changed
+
+        def _do_sync() -> dict[str, bool]:
+            try:
+                if self._closed:
+                    return {}
+                with self._archive_sync_op_lock:
+                    if self._closed:
+                        return {}
+                    changed = sync_runs_archive_on_disk(
+                        self.store.data_dir,
+                        conversation_ids=cids,
+                        query_fn=qfn or query_conversation_archived,
+                    )
+                if self._closed:
+                    return changed
+                for rid, became_archived in changed.items():
+                    if became_archived:
+                        with self._lock:
+                            active = self._active_turns.get(rid)
+                        if active is not None and not active.done:
+                            try:
+                                self.steer(rid, action="interrupt", message="Parent conversation archived", source="system")
+                            except Exception:
+                                pass
+                    self.store.notify_focus_change()
+                return changed
+            except Exception:
+                return {}
+            finally:
+                if not force:
+                    with self._lock:
+                        self._archive_sync_inflight = False
+
+        if force:
+            return _do_sync()
+
+        t = threading.Thread(target=_do_sync, name="codex-archive-sync", daemon=True)
+        with self._lock:
+            self._archive_sync_thread = t
+        t.start()
+        return {}
 
     def _assert_run_accessible(
         self,
@@ -2197,6 +2243,8 @@ class RunManager:
             return res_empty
 
         meta = self.store.load_meta(resolved)
+        if meta:
+            meta = self._maybe_backfill_token_usage(resolved, meta)
         if meta and meta.get("cwd"):
             default_cwd = str(meta["cwd"])
         events = self.store.load_events(resolved, since_seq=int(since_seq or 0))
@@ -3133,12 +3181,90 @@ class RunManager:
             "total_tokens": max(0, tot),
         }
 
+    def _maybe_backfill_token_usage(self, run_id: str, meta: dict[str, Any]) -> dict[str, Any]:
+        """Self-heal legacy runs whose persisted `token_usage` recorded cumulative `total`
+        instead of per-turn `last` by tail-reading the matching local Codex rollout JSONL once."""
+        tu = meta.get("token_usage")
+        if isinstance(tu, dict) and tu.get("source") == "last":
+            return meta
+        tid = str(meta.get("thread_id") or "").strip()
+        if not tid:
+            return meta
+        with self._lock:
+            if run_id in self._rollout_backfill_checked:
+                return meta
+            self._rollout_backfill_checked.add(run_id)
+        try:
+            sessions_root = _codex_home_dir() / "sessions"
+            if not sessions_root.is_dir():
+                return meta
+            # Fast targeted lookup using created_at YYYY/MM/DD folder first, fallback to rglob
+            cand_path: Optional[Path] = None
+            created = str(meta.get("created_at") or "")
+            m_date = re.match(r"^(\d{4})-(\d{2})-(\d{2})", created)
+            if m_date:
+                day_dir = sessions_root / m_date.group(1) / m_date.group(2) / m_date.group(3)
+                if day_dir.is_dir():
+                    hits = list(day_dir.glob(f"*{tid}*.jsonl"))
+                    if hits:
+                        cand_path = hits[0]
+            if cand_path is None:
+                hits = list(sessions_root.rglob(f"*{tid}*.jsonl"))
+                if hits:
+                    cand_path = hits[0]
+            if cand_path is None or not cand_path.is_file():
+                return meta
+            # Tail-read last 128 KB for the latest token_count event (<1ms)
+            size = cand_path.stat().st_size
+            with open(cand_path, "rb") as fh:
+                if size > 131072:
+                    fh.seek(size - 131072)
+                tail_text = fh.read().decode("utf-8", errors="replace")
+            last_info: Optional[dict[str, Any]] = None
+            for line in reversed(tail_text.splitlines()):
+                if '"token_count"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    payload = obj.get("payload") if isinstance(obj, dict) else None
+                    if isinstance(payload, dict) and payload.get("type") == "token_count":
+                        info = payload.get("info")
+                        if isinstance(info, dict) and isinstance(info.get("last_token_usage"), dict):
+                            last_info = info
+                            break
+                except Exception:
+                    continue
+            if last_info is not None:
+                self._update_token_usage(run_id, last_info)
+                refreshed = self.store.load_meta(run_id)
+                if refreshed is not None:
+                    return refreshed
+        except Exception:
+            pass
+        return meta
+
     def _update_token_usage(self, run_id: str, tu: dict[str, Any]) -> None:
         """Record accurate per-turn context window occupancy from `tokenUsage.last`
         (falling back to `total`/direct only when `last` is absent) while keeping
         cumulative thread totals in separate `cumulative_*` fields."""
-        last_raw = tu.get("last") if isinstance(tu.get("last"), dict) else tu.get("last_token_usage")
-        total_raw = tu.get("total") if isinstance(tu.get("total"), dict) else tu.get("total_token_usage")
+        last_raw = (
+            tu.get("last")
+            if isinstance(tu.get("last"), dict)
+            else (
+                tu.get("lastTokenUsage")
+                if isinstance(tu.get("lastTokenUsage"), dict)
+                else tu.get("last_token_usage")
+            )
+        )
+        total_raw = (
+            tu.get("total")
+            if isinstance(tu.get("total"), dict)
+            else (
+                tu.get("totalTokenUsage")
+                if isinstance(tu.get("totalTokenUsage"), dict)
+                else tu.get("total_token_usage")
+            )
+        )
         ctx_window_raw = (
             tu.get("modelContextWindow")
             or tu.get("contextWindow")
@@ -3224,4 +3350,9 @@ class RunManager:
             pass
 
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            t = self._archive_sync_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=1.5)
         self.client.close()

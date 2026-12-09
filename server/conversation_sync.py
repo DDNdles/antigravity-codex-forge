@@ -44,7 +44,7 @@ def is_real_conversation_id(cid: Optional[str]) -> bool:
 def query_conversation_archived(
     conversation_id: str,
     *,
-    timeout: float = 2.0,
+    timeout: float = 0.6,
 ) -> Optional[bool]:
     """Query Antigravity's documented ConversationService for a conversation's archived state.
 
@@ -61,7 +61,13 @@ def query_conversation_archived(
     if not addr or not tok:
         return None
 
-    url = f"http://{addr}/product.v1.ConversationService/GetConversation"
+    # Avoid ~2000ms Windows IPv6 ::1 fallback stall on `localhost:<port>`
+    if addr.lower().startswith("localhost:"):
+        addr = "127.0.0.1:" + addr[len("localhost:"):]
+    elif addr.lower().startswith("http://localhost:"):
+        addr = "http://127.0.0.1:" + addr[len("http://localhost:"):]
+    url = addr if addr.lower().startswith(("http://", "https://")) else f"http://{addr}"
+    url = f"{url.rstrip('/')}/product.v1.ConversationService/GetConversation"
     body = json.dumps({"conversationId": cid}).encode("utf-8")
     req = urllib.request.Request(
         url,

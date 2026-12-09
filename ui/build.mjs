@@ -64,10 +64,11 @@ const template = readFileSync(resolve(__dirname, "src/template.html"), "utf8");
 const fontPath = resolve(__dirname, "assets/fonts/google-sans-flex.woff2");
 const monoLatinPath = resolve(__dirname, "assets/fonts/google-sans-code-latin.woff2");
 const monoLatinExtPath = resolve(__dirname, "assets/fonts/google-sans-code-latin-ext.woff2");
+const sansFontCss = existsSync(fontPath)
+  ? `@font-face{font-family:"Google Sans Flex";font-style:normal;font-weight:100 1000;font-stretch:92%;font-display:swap;src:url(data:font/woff2;base64,${readFileSync(fontPath).toString("base64")}) format("woff2");}`
+  : "";
 const fontCss =
-  (existsSync(fontPath)
-    ? `@font-face{font-family:"Google Sans Flex";font-style:normal;font-weight:100 1000;font-stretch:92%;font-display:swap;src:url(data:font/woff2;base64,${readFileSync(fontPath).toString("base64")}) format("woff2");}`
-    : "") +
+  sansFontCss +
   (existsSync(monoLatinPath)
     ? `@font-face{font-family:"Google Sans Code";font-style:normal;font-weight:300 800;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD;src:url(data:font/woff2;base64,${readFileSync(monoLatinPath).toString("base64")}) format("woff2");}`
     : "") +
@@ -85,7 +86,7 @@ const html = template
 const outFile = resolve(distDir, "app.html");
 writeFileSync(outFile, html, "utf8");
 
-// Ultra-light inline card bundle (zero embedded fonts, zero zod/ext-apps)
+// Ultra-light inline card bundle (~20 KB: zero embedded WOFF2 fonts, zero zod/ext-apps)
 const safeInlineCss = inlineCssCode.replace(/<\/style>/gi, "<\\/style>");
 const safeInlineJs = inlineJsCode.replace(/<\/script>/gi, "<\\/script>");
 const inlineHtml = template

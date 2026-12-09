@@ -1322,6 +1322,10 @@ button:focus:not(:focus-visible) {
   overflow: hidden;
 }
 
+.ag-user-bubble.is-collapsible {
+  cursor: pointer;
+}
+
 .ag-user-text {
   white-space: pre-wrap;
   margin: 0;
@@ -1339,21 +1343,12 @@ button:focus:not(:focus-visible) {
   margin-bottom: 3px;
 }
 
-.ag-user-text-clamped {
-  display: -webkit-box;
-  -webkit-line-clamp: 4;
-  -webkit-box-orient: vertical;
+/* Native Antigravity long user prompt collapse (max-h-[9em] / ~6 lines + bottom fade; click bubble to expand) */
+.ag-user-text.is-collapsed {
+  max-height: 124px;
   overflow: hidden;
-}
-
-.ag-user-expand-btn {
-  margin-top: 4px;
-  font-size: var(--ag-text-base);
-  font-weight: var(--ag-weight-medium);
-  color: var(--ag-link);
-}
-.ag-user-expand-btn:hover {
-  text-decoration: underline;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 72%, transparent 100%);
 }
 
 .ag-user-foot {

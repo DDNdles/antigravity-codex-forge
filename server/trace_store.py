@@ -834,16 +834,40 @@ class TraceStore:
         persisted trace events and actual filesystem inspection (never Codex's self-report)."""
         events = self.load_events(run_id, stage_id=stage_id, round_num=round_num)
 
-        # 1. Gather all touched files from file_change events + diff manifests
+        # 1. Gather all touched files from file_change events + diff manifests,
+        # canonicalizing absolute/relative paths to deduplicated cwd-relative POSIX paths.
+        base_cwd = Path(cwd).resolve() if cwd else Path.cwd().resolve()
+
+        def _canon_file_path(raw_fp: str) -> tuple[str, str, Path]:
+            raw_s = str(raw_fp or "").strip()
+            p = Path(raw_s)
+            abs_p = (p if p.is_absolute() else (base_cwd / p)).resolve()
+            norm_key = os.path.normcase(str(abs_p))
+            try:
+                rel = abs_p.relative_to(base_cwd).as_posix()
+                display = rel or abs_p.name
+            except ValueError:
+                display = raw_s.replace("\\", "/")
+            return norm_key, display, abs_p
+
         file_map: dict[str, dict[str, Any]] = {}
         for diff_entry in self.list_round_diffs(run_id, stage_id, round_num):
-            fp = diff_entry["path"]
-            file_map[fp] = {
-                "path": fp,
-                "kind": diff_entry.get("kind", "update"),
-                "added": diff_entry.get("added", 0),
-                "removed": diff_entry.get("removed", 0),
-            }
+            fp = diff_entry.get("path")
+            if not fp:
+                continue
+            key, display, abs_p = _canon_file_path(fp)
+            prev = file_map.get(key)
+            if prev is None:
+                file_map[key] = {
+                    "path": display,
+                    "abs_path": abs_p,
+                    "kind": diff_entry.get("kind", "update"),
+                    "added": int(diff_entry.get("added") or 0),
+                    "removed": int(diff_entry.get("removed") or 0),
+                }
+            else:
+                prev["added"] = max(prev["added"], int(diff_entry.get("added") or 0))
+                prev["removed"] = max(prev["removed"], int(diff_entry.get("removed") or 0))
 
         for ev in events:
             if ev.get("kind") == "file_change":
@@ -851,40 +875,69 @@ class TraceStore:
                     fp = ch.get("path")
                     if not fp:
                         continue
-                    prev = file_map.get(fp, {"path": fp, "kind": ch.get("kind", "update"), "added": 0, "removed": 0})
-                    prev["kind"] = ch.get("kind", prev["kind"])
+                    key, display, abs_p = _canon_file_path(fp)
+                    prev = file_map.get(
+                        key,
+                        {
+                            "path": display,
+                            "abs_path": abs_p,
+                            "kind": ch.get("kind", "update"),
+                            "added": 0,
+                            "removed": 0,
+                        },
+                    )
+                    if ch.get("kind"):
+                        prev["kind"] = ch.get("kind")
                     prev["added"] = max(prev["added"], int(ch.get("added") or 0))
                     prev["removed"] = max(prev["removed"], int(ch.get("removed") or 0))
-                    file_map[fp] = prev
+                    file_map[key] = prev
+
+        # Detect shell cleanup commands (rm / Remove-Item / del / unlink) so intentionally
+        # deleted temporary helper scripts are marked "removed" instead of red "missing_on_disk".
+        cleanup_cmd_texts: list[str] = []
+        for ev in events:
+            if ev.get("kind") == "command":
+                cmd_txt = str((ev.get("payload") or {}).get("command") or "")
+                if re.search(r"\b(remove-item|rm|del|erase|unlink|ri|git\s+clean|git\s+rm)\b", cmd_txt, re.I):
+                    cleanup_cmd_texts.append(cmd_txt.replace("\\", "/").lower())
 
         files_touched: list[dict[str, Any]] = []
         empty_files: list[str] = []
         missing_files: list[str] = []
-        base_cwd = Path(cwd) if cwd else Path.cwd()
 
-        for fp, info in sorted(file_map.items()):
-            p = Path(fp)
-            abs_path = p if p.is_absolute() else (base_cwd / p)
+        for _key, info in sorted(file_map.items(), key=lambda kv: kv[1]["path"].lower()):
+            fp = info["path"]
+            abs_path: Path = info["abs_path"]
             exists = abs_path.exists()
             size_bytes: Optional[int] = None
             anomaly: Optional[str] = None
+            eff_kind = str(info["kind"] or "update")
             if exists and abs_path.is_file():
                 try:
                     size_bytes = abs_path.stat().st_size
                 except OSError:
                     size_bytes = None
-                if size_bytes == 0 and info["kind"] != "delete":
+                if size_bytes == 0 and eff_kind != "delete":
                     anomaly = "empty_0B"
                     empty_files.append(fp)
-            elif info["kind"] != "delete":
-                anomaly = "missing_on_disk"
-                missing_files.append(fp)
+            elif eff_kind != "delete":
+                fname_low = abs_path.name.lower()
+                rel_low = fp.replace("\\", "/").lower()
+                was_cleaned = any(fname_low in c or rel_low in c for c in cleanup_cmd_texts)
+                is_temp_dot = fname_low.startswith((".", "tmp_", "_tmp")) and fname_low.endswith(
+                    (".py", ".js", ".mjs", ".ps1", ".sh", ".tmp", ".bak")
+                )
+                if was_cleaned or is_temp_dot:
+                    eff_kind = "delete"
+                else:
+                    anomaly = "missing_on_disk"
+                    missing_files.append(fp)
 
             files_touched.append(
                 {
                     "path": fp,
                     "abs_path": str(abs_path),
-                    "kind": info["kind"],
+                    "kind": eff_kind,
                     "added": info["added"],
                     "removed": info["removed"],
                     "exists": exists,
