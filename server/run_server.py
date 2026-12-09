@@ -1126,6 +1126,10 @@ class StdioMcpTransport:
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=24, thread_name_prefix="forge-mcp"
         )
+        # Isolate blocking long-poll forge_app_state(wait_ms>0) calls from control-plane RPCs
+        self._poll_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=12, thread_name_prefix="forge-poll"
+        )
         self.server.set_notification_sender(self.send_notification)
 
     def send_notification(self, method: str, params: Optional[dict[str, Any]] = None) -> None:
@@ -1148,6 +1152,21 @@ class StdioMcpTransport:
                 out.write(raw + b"\n")
             out.flush()
 
+    @staticmethod
+    def _is_blocking_long_poll(parsed: Any) -> bool:
+        if not isinstance(parsed, dict) or parsed.get("method") != "tools/call":
+            return False
+        params = parsed.get("params")
+        if not isinstance(params, dict) or params.get("name") != "forge_app_state":
+            return False
+        args = params.get("arguments")
+        if not isinstance(args, dict):
+            return False
+        try:
+            return int(args.get("wait_ms") or 0) > 0
+        except (TypeError, ValueError):
+            return False
+
     def _dispatch_async(self, parsed: Any, mode: str) -> None:
         def _worker() -> None:
             try:
@@ -1163,7 +1182,8 @@ class StdioMcpTransport:
                 sys.stderr.write(f"[codex-forge] worker error: {exc}\n")
                 sys.stderr.flush()
 
-        self._pool.submit(_worker)
+        target_pool = self._poll_pool if self._is_blocking_long_poll(parsed) else self._pool
+        target_pool.submit(_worker)
 
     def serve_forever(self) -> None:
         # Force binary mode on Windows so \n isn't mangled into \r\n
@@ -1215,6 +1235,7 @@ class StdioMcpTransport:
                     continue
                 self._dispatch_async(parsed, self._framing_mode)
         finally:
+            self._poll_pool.shutdown(wait=False, cancel_futures=True)
             self._pool.shutdown(wait=False, cancel_futures=True)
             self.server.manager.close()
 

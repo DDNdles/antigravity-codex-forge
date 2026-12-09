@@ -131,6 +131,9 @@ class CodexAppServerClient:
         self._lock = threading.RLock()
         self._pending_lock = threading.Lock()
         self._write_lock = threading.Lock()
+        self._approval_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="codex-approval"
+        )
         self._next_id = 1
         self._pending: dict[int, concurrent.futures.Future[Any]] = {}
         self._loaded_threads: set[str] = set()
@@ -211,11 +214,17 @@ class CodexAppServerClient:
 
         exe = find_codex_executable(self._codex_bin_override)
         creationflags = 0
+        cmd = [exe]
         if sys.platform == "win32":
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # Prevent Windows Codex elevated sandbox setup from popping UAC dialogs
+            # when ~/.codex/config.toml has [windows] sandbox = "elevated" (e.g. from Codex Desktop).
+            if not os.environ.get("CODEX_FORGE_ALLOW_WINDOWS_ELEVATED"):
+                cmd.extend(["-c", "windows.sandbox=unelevated"])
+        cmd.extend(["app-server", "--stdio"])
 
         self._proc = subprocess.Popen(
-            [exe, "app-server", "--stdio"],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -409,11 +418,15 @@ class CodexAppServerClient:
                     res = self._default_server_request_result(method, params) or {"decision": "decline"}
                 self._finish_server_request(req_id, method, params, res)
 
-            threading.Thread(
-                target=_resolve_async,
-                name=f"codex-approval-{req_id}",
-                daemon=True,
-            ).start()
+            try:
+                self._approval_pool.submit(_resolve_async)
+            except RuntimeError:
+                self._finish_server_request(
+                    req_id,
+                    method,
+                    params,
+                    self._default_server_request_result(method, params) or {"decision": "decline"},
+                )
             return
 
         result = self._default_server_request_result(method, params)
@@ -721,6 +734,7 @@ class CodexAppServerClient:
             self._proc = None
             self._initialized = False
             self._loaded_threads.clear()
+        self._approval_pool.shutdown(wait=False, cancel_futures=True)
         if proc is not None and proc.poll() is None:
             try:
                 if proc.stdin:

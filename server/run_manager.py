@@ -6,6 +6,7 @@ Pure Python 3.13 standard library.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -49,6 +50,34 @@ from .workspace_manager import (
     normalize_workspace_mode,
     prepare_workspace,
 )
+
+
+def _call_with_supported_kwargs(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+    """Invoke `fn` filtering kwargs to its declared signature (avoids catching unrelated inner TypeErrors)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
+
+
+def _describe_mcp_tool_call(srv: str, tool: str, arguments: Any) -> tuple[str, str]:
+    """Return human-readable (summary, active_focus) for an MCP tool call."""
+    label = ""
+    if isinstance(arguments, dict):
+        for key in ("title", "description", "query", "path"):
+            val = arguments.get(key)
+            if isinstance(val, str) and val.strip():
+                label = " ".join(val.strip().split())
+                break
+    if label:
+        short_label = label[:88] + ("…" if len(label) > 88 else "")
+        focus_label = label[:68] + ("…" if len(label) > 68 else "")
+        return (f"{srv}.{tool} · {short_label}", f"{focus_label}…")
+    return (f"Called {srv}.{tool}", f"Calling {tool}…")
 
 
 def _basename(path_str: str) -> str:
@@ -1559,10 +1588,17 @@ class RunManager:
         if meta is None:
             raise KeyError(f"Unknown run_id: {run_id}")
 
-        with self._lock:
-            existing_turn = self._active_turns.get(run_id)
-        if existing_turn is not None and not existing_turn.done:
-            # If an interrupt is currently settling, wait briefly so an immediate retry isn't dropped.
+        # Atomically check for an active turn and reserve the slot under self._lock
+        # so two concurrent run_stage calls for the same run_id can never overwrite each other.
+        turn_state: Optional[_ActiveTurnState] = None
+        while True:
+            with self._lock:
+                existing_turn = self._active_turns.get(run_id)
+                if existing_turn is None or existing_turn.done:
+                    turn_state = _ActiveTurnState(run_id, stage_id or "", 0)
+                    self._active_turns[run_id] = turn_state
+                    break
+            # An active turn is already running — wait briefly if an interrupt is settling.
             if existing_turn.interrupting:
                 deadline = time.monotonic() + 2.5
                 with existing_turn.cond:
@@ -1571,100 +1607,114 @@ class RunManager:
                         if rem <= 0:
                             break
                         existing_turn.cond.wait(timeout=min(rem, 0.25))
-            if not existing_turn.done:
-                # Never silently drop a follow-up prompt sent to a running subagent:
-                # auto-route via live turn/steer (matching native Antigravity send_message).
-                clean_msg = (prompt or "").strip()
-                if clean_msg and not existing_turn.interrupting:
-                    boot_deadline = time.monotonic() + 1.0
-                    while not existing_turn.turn_id and not existing_turn.done and time.monotonic() < boot_deadline:
-                        time.sleep(0.03)
-                    if not existing_turn.done and existing_turn.turn_id:
-                        steer_res = self.steer(run_id, action="steer", message=clean_msg, source=prompt_source)
-                        if steer_res.get("ok"):
-                            snap = self._build_running_snapshot(run_id, existing_turn)
-                            snap["status"] = "steered"
-                            snap["steered"] = True
-                            snap["steer_result"] = steer_res
-                            return snap
-                snap = self._build_running_snapshot(run_id, existing_turn)
-                snap["busy_rejected"] = True
-                return snap
+                if existing_turn.done:
+                    continue
+            # Never silently drop a follow-up prompt sent to a running subagent:
+            # auto-route via live turn/steer (matching native Antigravity send_message).
+            clean_msg = (prompt or "").strip()
+            if clean_msg and not existing_turn.interrupting:
+                boot_deadline = time.monotonic() + 1.0
+                while not existing_turn.turn_id and not existing_turn.done and time.monotonic() < boot_deadline:
+                    time.sleep(0.03)
+                if existing_turn.done:
+                    continue
+                if existing_turn.turn_id:
+                    steer_res = self.steer(run_id, action="steer", message=clean_msg, source=prompt_source)
+                    if steer_res.get("ok"):
+                        snap = self._build_running_snapshot(run_id, existing_turn)
+                        snap["status"] = "steered"
+                        snap["steered"] = True
+                        snap["steer_result"] = steer_res
+                        return snap
+            snap = self._build_running_snapshot(run_id, existing_turn)
+            snap["busy_rejected"] = True
+            return snap
 
-        # Find or resolve stage (stage_id optional in default subagent mode)
-        stage_ids = [s["stage_id"] for s in meta["stages"]]
-        if not stage_id:
-            stage_id = meta.get("active_stage_id") or stage_ids[0]
-        if stage_id not in stage_ids:
-            raise KeyError(f"Unknown stage_id `{stage_id}` in run `{run_id}`. Available: {stage_ids}")
+        assert turn_state is not None
+        try:
+            # Find or resolve stage (stage_id optional in default subagent mode)
+            stage_ids = [s["stage_id"] for s in meta["stages"]]
+            if not stage_id:
+                stage_id = meta.get("active_stage_id") or stage_ids[0]
+            if stage_id not in stage_ids:
+                raise KeyError(f"Unknown stage_id `{stage_id}` in run `{run_id}`. Available: {stage_ids}")
 
-        effective_sandbox = normalize_sandbox_mode(sandbox or meta.get("sandbox") or "workspace-write")
-        effective_approval = _normalize_approval_policy(meta.get("approval_policy") or "never")
-        effective_model = model or meta.get("model")
-        # Non-sticky per-turn reasoning_effort: applies only to this turn without mutating meta["reasoning_effort"]
-        effective_effort = reasoning_effort or meta.get("reasoning_effort")
-        cwd = meta["cwd"]
-        thread_id = meta.get("thread_id")
-        dev_instructions = _developer_instructions_for_role(role or str(meta.get("role") or "")) if prompt_source == "gemini" else None
+            effective_sandbox = normalize_sandbox_mode(sandbox or meta.get("sandbox") or "workspace-write")
+            effective_approval = _normalize_approval_policy(meta.get("approval_policy") or "never")
+            effective_model = model or meta.get("model")
+            # Non-sticky per-turn reasoning_effort: applies only to this turn without mutating meta["reasoning_effort"]
+            effective_effort = reasoning_effort or meta.get("reasoning_effort")
+            cwd = meta["cwd"]
+            thread_id = meta.get("thread_id")
+            dev_instructions = _developer_instructions_for_role(role or str(meta.get("role") or "")) if prompt_source == "gemini" else None
 
-        # Optional parent Antigravity step x~xxx context handoff (strictly opt-in)
-        parent_ctx_block = ""
-        clean_parent_steps = str(parent_steps or "").strip()
-        if clean_parent_steps:
-            bound_cid = str(meta.get("conversation_id") or "").strip()
-            if bound_cid:
-                parent_ctx_block = build_parent_steps_context(bound_cid, clean_parent_steps)
-        dispatched_prompt = f"{parent_ctx_block}\n\n{prompt}" if parent_ctx_block else prompt
-        clean_images = [str(p).strip() for p in (images or []) if str(p or "").strip()]
+            # Optional parent Antigravity step x~xxx context handoff (strictly opt-in)
+            parent_ctx_block = ""
+            clean_parent_steps = str(parent_steps or "").strip()
+            if clean_parent_steps:
+                bound_cid = str(meta.get("conversation_id") or "").strip()
+                if bound_cid:
+                    parent_ctx_block = build_parent_steps_context(bound_cid, clean_parent_steps)
+            dispatched_prompt = f"{parent_ctx_block}\n\n{prompt}" if parent_ctx_block else prompt
+            clean_images = [str(p).strip() for p in (images or []) if str(p or "").strip()]
 
-        # Mark running and append prompt BEFORE potentially slow thread_start/resume
-        # so the UI renders the user bubble and live indicator in <15ms.
-        round_num = 1
+            # Mark running and append prompt BEFORE potentially slow thread_start/resume
+            # so the UI renders the user bubble and live indicator in <15ms.
+            round_num = 1
 
-        def _prepare(m: dict[str, Any]) -> None:
-            nonlocal round_num
-            if effective_model:
-                m["model"] = effective_model
-            m["status"] = "running"
-            m["active_stage_id"] = stage_id
-            m["active_focus"] = "Starting Codex…" if not thread_id else f"Starting {stage_id}…"
-            m["turn_started_at_ms"] = now_ms()
-            m["plan_steps"] = []
-            for st in m["stages"]:
-                if st["stage_id"] == stage_id:
-                    st["current_round"] = int(st.get("current_round") or 0) + 1
-                    round_num = st["current_round"]
-                    st["status"] = "running"
-                    break
-            m["active_round"] = round_num
+            def _prepare(m: dict[str, Any]) -> None:
+                nonlocal round_num
+                if effective_model:
+                    m["model"] = effective_model
+                m["status"] = "running"
+                m["active_stage_id"] = stage_id
+                m["active_focus"] = "Starting Codex…" if not thread_id else f"Starting {stage_id}…"
+                m["turn_started_at_ms"] = now_ms()
+                m["plan_steps"] = []
+                for st in m["stages"]:
+                    if st["stage_id"] == stage_id:
+                        st["current_round"] = int(st.get("current_round") or 0) + 1
+                        round_num = st["current_round"]
+                        st["status"] = "running"
+                        break
+                m["active_round"] = round_num
 
-        self.store.update_meta(run_id, _prepare)
+            self.store.update_meta(run_id, _prepare)
 
-        turn_state = _ActiveTurnState(run_id, stage_id, round_num)
-        with self._lock:
-            if thread_id:
-                self._thread_to_run[thread_id] = run_id
-            self._active_turns[run_id] = turn_state
+            turn_state.stage_id = stage_id
+            turn_state.round_num = round_num
+            with self._lock:
+                if thread_id:
+                    self._thread_to_run[thread_id] = run_id
 
-        self._cancel_pending_approvals(run_id)
-        self.store.clear_live_items(run_id)
-        self.store.append_event(
-            run_id,
-            stage_id,
-            round_num,
-            "stage_prompt",
-            f"Dispatched {stage_id} · Round {round_num}",
-            {
-                "prompt": prompt,
-                "source": prompt_source,
-                "model": effective_model,
-                "effort": effective_effort,
-                "sandbox": effective_sandbox,
-                "parent_steps": clean_parent_steps if parent_ctx_block else "",
-                "images": clean_images,
-            },
-            status="completed",
-        )
+            self._cancel_pending_approvals(run_id)
+            self.store.clear_live_items(run_id)
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "stage_prompt",
+                f"Dispatched {stage_id} · Round {round_num}",
+                {
+                    "prompt": prompt,
+                    "source": prompt_source,
+                    "model": effective_model,
+                    "effort": effective_effort,
+                    "sandbox": effective_sandbox,
+                    "parent_steps": clean_parent_steps if parent_ctx_block else "",
+                    "images": clean_images,
+                },
+                status="completed",
+            )
+        except Exception:
+            with turn_state.cond:
+                turn_state.done = True
+                turn_state.turn_status = "failed"
+                turn_state.cond.notify_all()
+            with self._lock:
+                if self._active_turns.get(run_id) is turn_state:
+                    self._active_turns.pop(run_id, None)
+            raise
 
         # Ensure persistent thread_id (NEVER reset or discard thread across stages/rounds!)
         # and dispatch turn/start on it.
@@ -1672,21 +1722,14 @@ class RunManager:
             nonlocal thread_id, effective_model
             try:
                 if not thread_id:
-                    try:
-                        start_res = self.client.thread_start(
-                            cwd=cwd,
-                            sandbox=effective_sandbox,
-                            model=effective_model,
-                            approval_policy=effective_approval,
-                            developer_instructions=dev_instructions,
-                        )
-                    except TypeError:
-                        start_res = self.client.thread_start(
-                            cwd=cwd,
-                            sandbox=effective_sandbox,
-                            model=effective_model,
-                            approval_policy=effective_approval,
-                        )
+                    start_res = _call_with_supported_kwargs(
+                        self.client.thread_start,
+                        cwd=cwd,
+                        sandbox=effective_sandbox,
+                        model=effective_model,
+                        approval_policy=effective_approval,
+                        developer_instructions=dev_instructions,
+                    )
                     thread_id = start_res["thread_id"]
                     if not effective_model and start_res.get("model"):
                         effective_model = start_res["model"]
@@ -1700,45 +1743,27 @@ class RunManager:
                         ),
                     )
                 else:
-                    try:
-                        self.client.thread_resume(
-                            thread_id=thread_id,
-                            cwd=cwd,
-                            sandbox=effective_sandbox,
-                            model=effective_model,
-                            approval_policy=effective_approval,
-                            developer_instructions=dev_instructions,
-                        )
-                    except TypeError:
-                        self.client.thread_resume(
-                            thread_id=thread_id,
-                            cwd=cwd,
-                            sandbox=effective_sandbox,
-                            model=effective_model,
-                            approval_policy=effective_approval,
-                        )
+                    _call_with_supported_kwargs(
+                        self.client.thread_resume,
+                        thread_id=thread_id,
+                        cwd=cwd,
+                        sandbox=effective_sandbox,
+                        model=effective_model,
+                        approval_policy=effective_approval,
+                        developer_instructions=dev_instructions,
+                    )
 
-                try:
-                    turn_res = self.client.turn_start(
-                        thread_id=thread_id,
-                        text=dispatched_prompt,
-                        cwd=cwd,
-                        model=effective_model,
-                        effort=effective_effort,
-                        sandbox=effective_sandbox,
-                        approval_policy=effective_approval,
-                        images=clean_images or None,
-                    )
-                except TypeError:
-                    turn_res = self.client.turn_start(
-                        thread_id=thread_id,
-                        text=dispatched_prompt,
-                        cwd=cwd,
-                        model=effective_model,
-                        effort=effective_effort,
-                        sandbox=effective_sandbox,
-                        approval_policy=effective_approval,
-                    )
+                turn_res = _call_with_supported_kwargs(
+                    self.client.turn_start,
+                    thread_id=thread_id,
+                    text=dispatched_prompt,
+                    cwd=cwd,
+                    model=effective_model,
+                    effort=effective_effort,
+                    sandbox=effective_sandbox,
+                    approval_policy=effective_approval,
+                    images=clean_images or None,
+                )
             except Exception as exc:
                 self._abort_turn_start(run_id, stage_id, round_num, turn_state, str(exc))
                 if wait_sec > 0:
@@ -2488,19 +2513,62 @@ class RunManager:
 
     @staticmethod
     def _compact_event_for_ui(ev: dict[str, Any]) -> dict[str, Any]:
-        if ev.get("kind") != "command":
-            return ev
+        kind = ev.get("kind")
         payload = ev.get("payload") or {}
-        out = str(payload.get("output") or "")
-        if len(out) <= 1200:
-            return ev
-        cloned = dict(ev)
-        cp = dict(payload)
-        cp["output"] = out[:600] + "\n… [truncated — click Load Full Output] …\n" + out[-600:]
-        cp["output_truncated"] = True
-        cp["output_total_chars"] = len(out)
-        cloned["payload"] = cp
-        return cloned
+        if kind == "command":
+            out = str(payload.get("output") or "")
+            if len(out) <= 1200:
+                return ev
+            cloned = dict(ev)
+            cp = dict(payload)
+            cp["output"] = out[:600] + "\n… [truncated — click Load Full Output] …\n" + out[-600:]
+            cp["output_truncated"] = True
+            cp["output_total_chars"] = len(out)
+            cloned["payload"] = cp
+            return cloned
+
+        if kind == "mcp_tool":
+            try:
+                raw_size = len(json.dumps(payload, ensure_ascii=False))
+            except Exception:
+                raw_size = 0
+            if raw_size <= 1600:
+                return ev
+            cloned = dict(ev)
+            cp = dict(payload)
+            args_obj = payload.get("arguments")
+            if isinstance(args_obj, dict):
+                trimmed_args: dict[str, Any] = {}
+                for k, v in args_obj.items():
+                    if isinstance(v, str) and len(v) > 400:
+                        trimmed_args[k] = v[:360] + " … [truncated]"
+                    else:
+                        trimmed_args[k] = v
+                cp["arguments"] = trimmed_args
+            res_obj = payload.get("result")
+            if isinstance(res_obj, dict) and isinstance(res_obj.get("content"), list):
+                trimmed_content: list[Any] = []
+                for block in res_obj["content"][:4]:
+                    if isinstance(block, dict) and isinstance(block.get("text"), str) and len(block["text"]) > 800:
+                        txt = block["text"]
+                        nb = dict(block)
+                        nb["text"] = txt[:450] + "\n… [truncated — click Load full] …\n" + txt[-350:]
+                        trimmed_content.append(nb)
+                    else:
+                        trimmed_content.append(block)
+                nr = dict(res_obj)
+                nr["content"] = trimmed_content
+                cp["result"] = nr
+            elif res_obj is not None:
+                res_s = json.dumps(res_obj, ensure_ascii=False)
+                if len(res_s) > 900:
+                    cp["result"] = res_s[:500] + " … [truncated — click Load full] … " + res_s[-300:]
+            cp["output_truncated"] = True
+            cp["output_total_chars"] = raw_size
+            cloned["payload"] = cp
+            return cloned
+
+        return ev
 
     # ------------------------------------------------------------------
     # Live Interactive Approval Handling (when approval_policy == "on-request")
@@ -3084,6 +3152,7 @@ class RunManager:
         if itype == "mcpToolCall":
             srv = str(item.get("server") or "mcp")
             tool = str(item.get("tool") or "tool")
+            mcp_summary, mcp_focus = _describe_mcp_tool_call(srv, tool, item.get("arguments"))
             self.store.start_live_item(
                 run_id,
                 stage_id=stage_id,
@@ -3091,11 +3160,11 @@ class RunManager:
                 turn_id=turn_id,
                 item_id=item_id,
                 kind="mcp_tool",
-                summary=f"Called {srv}.{tool}",
+                summary=mcp_summary,
                 payload={"server": srv, "tool": tool, "arguments": item.get("arguments")},
                 started_at_ms=started_ms,
             )
-            self._set_focus(run_id, f"Calling {tool}…")
+            self._set_focus(run_id, mcp_focus)
             return
 
         if itype == "webSearch":
@@ -3289,16 +3358,20 @@ class RunManager:
             srv = str(item.get("server") or "mcp")
             tool = str(item.get("tool") or "tool")
             st = str(item.get("status") or "completed")
+            mcp_args = item.get("arguments")
+            if mcp_args is None and live_prev:
+                mcp_args = (live_prev.get("payload") or {}).get("arguments")
+            mcp_summary, _ = _describe_mcp_tool_call(srv, tool, mcp_args)
             self.store.append_event(
                 run_id,
                 stage_id,
                 round_num,
                 "mcp_tool",
-                f"Called {srv}.{tool}",
+                mcp_summary,
                 {
                     "server": srv,
                     "tool": tool,
-                    "arguments": item.get("arguments"),
+                    "arguments": mcp_args,
                     "result": item.get("result"),
                     "error": item.get("error"),
                     "duration_ms": item.get("durationMs") or duration_ms,

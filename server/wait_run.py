@@ -26,6 +26,7 @@ if __package__ in (None, ""):
         sys.path.insert(0, _parent)
 
 from server.conversation_sync import stamp_run_conversation_id, sync_runs_archive_on_disk
+from server.trace_store import TraceStore
 
 
 def format_receipt_markdown(
@@ -209,6 +210,36 @@ def _scan_events(
     return receipt_ev, error_evs, latest_ev
 
 
+def _finalize_receipt_output(
+    data_dir: str | Path,
+    run_id: str,
+    payload: dict[str, Any],
+    *,
+    thread_id: Optional[str],
+    stage_status: str,
+) -> str:
+    receipt = dict(payload)
+    stale_server = False
+    tpath = Path(data_dir) / "runs" / run_id / "transcript.jsonl"
+    if not tpath.exists():
+        try:
+            TraceStore(data_dir).ensure_transcript(run_id)
+        except Exception:
+            pass
+    if not receipt.get("step_range") or not receipt.get("transcript_path"):
+        stale_server = True
+        if tpath.exists():
+            receipt["transcript_path"] = str(tpath)
+    out = format_receipt_markdown(
+        receipt,
+        thread_id=thread_id,
+        stage_status=stage_status,
+    )
+    if stale_server:
+        out += "\nNote: running codex-forge MCP server process is on an older version; refresh codex-forge MCP in Antigravity to activate the latest build."
+    return out
+
+
 def wait_for_run_round(
     data_dir: str | Path,
     run_id: str,
@@ -254,7 +285,9 @@ def wait_for_run_round(
                     if isinstance(st_obj, dict) and st_obj.get("stage_id") == (stage_id or receipt_ev.get("stage_id")):
                         stage_status = str(st_obj.get("status") or stage_status)
                         break
-                return format_receipt_markdown(
+                return _finalize_receipt_output(
+                    data_dir,
+                    run_id,
                     receipt_ev["payload"],
                     thread_id=meta.get("thread_id"),
                     stage_status=stage_status,
@@ -295,7 +328,9 @@ def wait_for_run_round(
                     # Final re-scan in case receipt flushed right before meta update
                     receipt_ev, error_evs, _ = _scan_events(events_path, stage_id, target_round)
                     if receipt_ev is not None and isinstance(receipt_ev.get("payload"), dict):
-                        return format_receipt_markdown(
+                        return _finalize_receipt_output(
+                            data_dir,
+                            run_id,
                             receipt_ev["payload"],
                             thread_id=meta.get("thread_id"),
                             stage_status=status,
@@ -324,7 +359,9 @@ def wait_for_run_round(
                     receipt_ev, _, _ = _scan_events(events_path, stage_id, target_round)
                     if receipt_ev is not None and isinstance(receipt_ev.get("payload"), dict):
                         meta_final = _read_meta(meta_path) or {}
-                        return format_receipt_markdown(
+                        return _finalize_receipt_output(
+                            data_dir,
+                            run_id,
                             receipt_ev["payload"],
                             thread_id=meta_final.get("thread_id"),
                             stage_status=str(meta_final.get("status") or "completed"),

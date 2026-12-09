@@ -1608,6 +1608,127 @@ class CodexForgeTests(unittest.TestCase):
         self.assertTrue((repo / "中文测试.txt").is_file())
         self.manager.manage_workspace(ws_run["run_id"], action="cleanup", conversation_id="conv-15")
 
+    def test_v0116_hardening_uac_concurrency_mcp_compact_and_excerpt(self) -> None:
+        from server.run_manager import _call_with_supported_kwargs
+        from server.run_server import StdioMcpTransport
+        from server.trace_store import format_transcript_entry
+        from server.wait_run import _finalize_receipt_output, wait_for_run_round
+
+        # 1. _call_with_supported_kwargs filters unknown kwargs WITHOUT swallowing inner TypeErrors
+        def _strict_fn(a: int) -> int:
+            return a + "bad"  # type: ignore[operator]
+
+        with self.assertRaises(TypeError):
+            _call_with_supported_kwargs(_strict_fn, a=1, unused_kw="ignored")
+
+        # 2. Long-poll pool routing isolates forge_app_state(wait_ms>0) from control-plane calls
+        self.assertTrue(
+            StdioMcpTransport._is_blocking_long_poll(
+                {"method": "tools/call", "params": {"name": "forge_app_state", "arguments": {"wait_ms": 15000}}}
+            )
+        )
+        self.assertFalse(
+            StdioMcpTransport._is_blocking_long_poll(
+                {"method": "tools/call", "params": {"name": "forge_app_state", "arguments": {"wait_ms": 0}}}
+            )
+        )
+        self.assertFalse(
+            StdioMcpTransport._is_blocking_long_poll(
+                {"method": "tools/call", "params": {"name": "forge_steer", "arguments": {"action": "interrupt"}}}
+            )
+        )
+
+        # 3. Atomic active-turn reservation prevents concurrent run_stage double-start race
+        run_meta = self.manager.create_run("Race Test", str(self.work_dir), "Goal", ["S1"], conversation_id="conv-16")
+        rid = run_meta["run_id"]
+        self.client.turn_delay_sec = 0.6
+        barrier = threading.Barrier(2)
+        results: list[dict] = []
+
+        def _launch(idx: int) -> None:
+            barrier.wait()
+            res = self.manager.run_stage(rid, "stage-1", f"prompt-{idx}", wait_sec=0.0)
+            results.append(res)
+
+        t1 = threading.Thread(target=_launch, args=(1,))
+        t2 = threading.Thread(target=_launch, args=(2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertEqual(len(results), 2)
+        # Exactly one call should have incremented round to 1 and started a turn; the second steered or got busy
+        wait_for_run_round(self.store.data_dir, rid, "stage-1", 1, poll_sec=0.02)
+        self.assertEqual(self.manager.get_run(rid)["active_round"], 1)
+        self.assertTrue(any(r.get("steered") or r.get("busy_rejected") for r in results))
+
+        # 4. mcpToolCall uses arguments.title for focus/summary AND _compact_event_for_ui trims 100KB mcp_tool result
+        tid = self.manager.get_run(rid)["thread_id"]
+        self.manager._handle_item_started(
+            rid,
+            "stage-1",
+            1,
+            "turn-x",
+            {
+                "item": {
+                    "type": "mcpToolCall",
+                    "id": "call-big",
+                    "server": "node_repl",
+                    "tool": "js",
+                    "arguments": {"title": "Reading review files", "code": "x" * 1000},
+                }
+            },
+        )
+        self.assertIn("Reading review files", self.manager.get_run(rid)["active_focus"])
+        self.manager._handle_item_completed(
+            rid,
+            "stage-1",
+            1,
+            "turn-x",
+            {
+                "item": {
+                    "type": "mcpToolCall",
+                    "id": "call-big",
+                    "server": "node_repl",
+                    "tool": "js",
+                    "arguments": {"title": "Reading review files", "code": "x" * 1000},
+                    "result": {"content": [{"type": "text", "text": "A" * 100000}]},
+                    "status": "completed",
+                }
+            },
+        )
+        st_full = self.manager.get_app_state(run_id=rid, since_seq=0, lite=False, conversation_id="conv-16")
+        mcp_evs = [e for e in st_full["events"] if e.get("kind") == "mcp_tool"]
+        self.assertEqual(len(mcp_evs), 1)
+        self.assertIn("Reading review files", mcp_evs[0]["summary"])
+        self.assertTrue(mcp_evs[0]["payload"].get("output_truncated"))
+        self.assertLess(len(json.dumps(mcp_evs[0]["payload"])), 2600)
+        tr_entry = format_transcript_entry(
+            [e for e in self.store.load_events(rid) if e.get("kind") == "mcp_tool"][0]
+        )
+        self.assertEqual(tr_entry.get("title"), "Reading review files")
+        self.assertIn("result", tr_entry.get("truncated_fields") or [])
+
+        # 5. Receipt excerpt retains up to 2400 chars (not chopped at 500)
+        long_reply = "FINDING " * 200  # 1600 chars
+        self.store.append_event(rid, "stage-1", 1, "message", "Long reply", {"text": long_reply})
+        rec = self.store.build_verification_receipt(rid, "stage-1", 1, str(self.work_dir))
+        self.assertEqual(rec["codex_reply_excerpt"], long_reply.strip())
+
+        # 6. Stale MCP server fallback in wait_run backfills transcript.jsonl and emits upgrade note
+        tpath = self.store.transcript_path(rid)
+        if tpath.exists():
+            tpath.unlink()
+        stale_out = _finalize_receipt_output(
+            self.store.data_dir,
+            rid,
+            {"run_id": rid, "stage_id": "stage-1", "round": 1, "turn_status": "completed", "events_count": 3},
+            thread_id=tid,
+            stage_status="completed",
+        )
+        self.assertTrue(tpath.exists())
+        self.assertIn("older version", stale_out)
+
 
 if __name__ == "__main__":
     unittest.main()

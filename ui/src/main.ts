@@ -706,7 +706,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.15" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.16" }, {});
     this.setupSdkHandlers();
   }
 
@@ -3681,6 +3681,11 @@ class CodexForgeApp {
     el.dataset.genSig = sig;
     const isOpen = this.openMap.get(key) ?? false;
     const detail = st.kind === "plan" ? String(st.payload?.text || "") : JSON.stringify(st.payload || {}, null, 2);
+    const preIdAttr = st.eventId ? ` id="ag-ev-pre-${escapeHtml(st.eventId)}"` : "";
+    const truncFoot =
+      !st.isLive && st.payload?.output_truncated && st.eventId
+        ? `<div class="ag-term-foot"><span>Truncated (${Number(st.payload.output_total_chars || 0)} chars)</span><button type="button" class="ag-mini-btn" data-load-full-event="${escapeHtml(st.eventId)}">Load full</button></div>`
+        : "";
     el.innerHTML = `
       <div class="ag-tool-step ${isOpen ? "is-open" : ""}" data-acc-container="1">
         <button type="button" class="ag-tool-row" data-toggle-acc="${escapeHtml(key)}">
@@ -3691,7 +3696,7 @@ class CodexForgeApp {
         <div class="ag-accordion-body">
           <div class="ag-accordion-inner">
             <div class="ag-tool-detail">
-              <div class="ag-term-card"><pre class="ag-term-pre">${escapeHtml(detail)}</pre></div>
+              <div class="ag-term-card"><pre class="ag-term-pre"${preIdAttr}>${escapeHtml(detail)}</pre>${truncFoot}</div>
             </div>
           </div>
         </div>

@@ -177,6 +177,34 @@ def format_transcript_entry(event: dict[str, Any]) -> dict[str, Any]:
             truncated.append("prompt")
         elif prompt_txt:
             entry["prompt_preview"] = " ".join(prompt_txt.split())
+    elif kind == "mcp_tool":
+        entry["server"] = str(payload.get("server") or "mcp")
+        entry["tool"] = str(payload.get("tool") or "tool")
+        args_obj = payload.get("arguments")
+        if isinstance(args_obj, dict) and args_obj.get("title"):
+            entry["title"] = str(args_obj["title"])[:140]
+        if payload.get("duration_ms") is not None:
+            entry["duration_ms"] = payload.get("duration_ms")
+        raw_res = payload.get("result")
+        res_text = ""
+        if isinstance(raw_res, dict) and isinstance(raw_res.get("content"), list):
+            parts = [
+                str(c.get("text") or "")
+                for c in raw_res["content"]
+                if isinstance(c, dict) and c.get("text")
+            ]
+            res_text = "\n".join(parts).strip()
+        elif raw_res is not None:
+            res_text = json.dumps(raw_res, ensure_ascii=False)
+        if res_text:
+            compact_res = " ".join(res_text.split())
+            if len(compact_res) > 220:
+                entry["result_preview"] = compact_res[:220] + "…"
+                truncated.append("result")
+            else:
+                entry["result_preview"] = compact_res
+        if payload.get("error"):
+            entry["error"] = str(payload.get("error"))[:200]
     elif kind == "error":
         entry["message"] = str(payload.get("message") or event.get("summary") or "")[:240]
     elif kind == "web_search":
@@ -1247,8 +1275,8 @@ class TraceStore:
                             )
                             scan_text(ev_id, ev_seq, "diff", added_only, DIFF_TODO_PATTERN)
 
-        reply_excerpt = last_agent_message[:500]
-        if len(last_agent_message) > 500:
+        reply_excerpt = last_agent_message[:2400]
+        if len(last_agent_message) > 2400:
             reply_excerpt += "…"
 
         step_start = int(events[0].get("seq") or 1) if events else 0
