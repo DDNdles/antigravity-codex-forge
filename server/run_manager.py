@@ -591,6 +591,26 @@ def _should_probe_codex_account(cfg: dict[str, Any]) -> bool:
     return provider in ("", "openai", "chatgpt")
 
 
+_SUBAGENT_DEVELOPER_INSTRUCTIONS = (
+    "You are running as a focused Antigravity coding subagent under Gemini's orchestration.\n"
+    "- Minimize serial round-trips: batch read-only file inspections into 1-2 commands and edit cohesively before running verification once.\n"
+    "- Never run web_search for local or workspace frameworks/files.\n"
+    "- Follow strict YAGNI minimalism: build ONLY what was requested (no unrequested settings pages, slash commands, or defensive fallback chains).\n"
+    "- Last-Message Handoff Rule: once edits and verification finish, output one concise final summary (files changed, checks run, key findings) and STOP immediately without trailing tool calls."
+)
+
+_READONLY_ROLE_SUFFIX = (
+    "\n- Read-only role: inspect files and report concrete file paths, line numbers, and findings without modifying workspace files."
+)
+
+
+def _developer_instructions_for_role(role: str = "") -> str:
+    r = (role or "").strip().lower()
+    if r in ("explorer", "reviewer"):
+        return _SUBAGENT_DEVELOPER_INSTRUCTIONS + _READONLY_ROLE_SUFFIX
+    return _SUBAGENT_DEVELOPER_INSTRUCTIONS
+
+
 class _ActiveTurnState:
     def __init__(self, run_id: str, stage_id: str, round_num: int) -> None:
         self.run_id = run_id
@@ -600,6 +620,7 @@ class _ActiveTurnState:
         self.started_at_ms: int = now_ms()
         self.last_activity_ms: int = self.started_at_ms
         self.done: bool = False
+        self.interrupting: bool = False
         self.turn_status: str = "inProgress"
         self.receipt: Optional[dict[str, Any]] = None
         self.error_message: Optional[str] = None
@@ -1369,6 +1390,9 @@ class RunManager:
         stage_id: str = "",
         title: str = "",
         cwd: str = "",
+        role: str = "",
+        fork_from_run_id: str = "",
+        images: Optional[list[str]] = None,
         workspace: Optional[str] = None,
         conversation_id: str = "",
         parent_steps: str = "",
@@ -1379,12 +1403,22 @@ class RunManager:
         wait_sec: float = 0.0,
     ) -> dict[str, Any]:
         """Unified Antigravity native subagent entrypoint:
-        - Without `run_id`: spawns a fresh persistent Codex subagent (`mode='subagent'`) and runs `prompt`.
-        - With `run_id`: sends a follow-up turn (or named `stage_id` dispatch) on that subagent's persistent `thread_id`.
+        - Without `run_id`: spawns a fresh persistent Codex subagent (`mode='subagent'`) — or forks from
+          `fork_from_run_id` via `thread/fork` — and runs `prompt`.
+        - With `run_id`: sends a follow-up turn (or auto-steers if already running) on the same `thread_id`.
         """
         text = (prompt or "").strip()
         if not text:
             raise ValueError("Prompt cannot be empty.")
+
+        norm_role = (role or "").strip().lower()
+        eff_sandbox = sandbox
+        eff_effort = reasoning_effort
+        if norm_role in ("explorer", "reviewer"):
+            if not eff_sandbox:
+                eff_sandbox = "read-only"
+            if not eff_effort:
+                eff_effort = "medium"
 
         resolved = (run_id or "").strip()
         meta = (
@@ -1394,27 +1428,60 @@ class RunManager:
         )
 
         if meta is None:
+            fork_src = (fork_from_run_id or "").strip()
+            forked_tid: Optional[str] = None
+            fork_cwd = cwd
+            if fork_src:
+                src_meta = self._assert_run_accessible(fork_src, conversation_id=conversation_id, allow_archived=True)
+                src_tid = str(src_meta.get("thread_id") or "").strip()
+                if not src_tid:
+                    raise ValueError(f"Cannot fork from `{fork_src}`: source run has no thread_id yet.")
+                if not fork_cwd:
+                    fork_cwd = str(src_meta.get("cwd") or "")
+                if hasattr(self.client, "thread_fork"):
+                    fork_res = self.client.thread_fork(
+                        src_tid,
+                        cwd=(fork_cwd or os.getcwd()),
+                        sandbox=normalize_sandbox_mode(eff_sandbox or src_meta.get("sandbox") or "workspace-write"),
+                        model=(model or src_meta.get("model")),
+                        approval_policy=_normalize_approval_policy(approval_policy or src_meta.get("approval_policy") or "never"),
+                        developer_instructions=_developer_instructions_for_role(norm_role),
+                    )
+                    forked_tid = fork_res.get("thread_id")
+
             short_title = (title or "").strip() or text.splitlines()[0].strip()[:48] or "Codex Subagent"
             meta = self.create_run(
                 title=short_title,
-                cwd=cwd or os.getcwd(),
+                cwd=fork_cwd or os.getcwd(),
                 goal=text,
                 stages=None,
                 mode="subagent",
                 workspace=workspace,
                 conversation_id=conversation_id,
-                sandbox=sandbox,
+                sandbox=eff_sandbox,
                 approval_policy=approval_policy,
                 model=model,
-                reasoning_effort=reasoning_effort,
+                reasoning_effort=eff_effort,
             )
             resolved = meta["run_id"]
-        elif any(v is not None for v in (model, reasoning_effort, sandbox, approval_policy)):
+            if forked_tid:
+                with self._lock:
+                    self._thread_to_run[forked_tid] = resolved
+                meta = self.store.update_meta(
+                    resolved,
+                    lambda m: (
+                        m.__setitem__("thread_id", forked_tid),
+                        m.__setitem__("forked_from_run_id", fork_src),
+                    ),
+                ) or meta
+            if norm_role:
+                meta = self.store.update_meta(resolved, lambda m: m.__setitem__("role", norm_role)) or meta
+        elif any(v is not None for v in (model, eff_sandbox, approval_policy)):
+            # NOTE: reasoning_effort is intentionally non-sticky on follow-up turns!
             self.update_run_config(
                 resolved,
                 model=model,
-                reasoning_effort=reasoning_effort,
-                sandbox=sandbox,
+                sandbox=eff_sandbox,
                 approval_policy=approval_policy,
             )
 
@@ -1427,9 +1494,11 @@ class RunManager:
             stage_id=target_stage,
             prompt=text,
             parent_steps=parent_steps,
+            role=(norm_role or str(meta.get("role") or "")),
+            images=images,
             model=model,
-            reasoning_effort=reasoning_effort,
-            sandbox=sandbox,
+            reasoning_effort=eff_effort,
+            sandbox=eff_sandbox,
             wait_sec=wait_sec,
             prompt_source="gemini",
         )
@@ -1478,6 +1547,8 @@ class RunManager:
         prompt: str,
         *,
         parent_steps: str = "",
+        role: str = "",
+        images: Optional[list[str]] = None,
         model: Optional[str] = None,
         reasoning_effort: Optional[str] = None,
         sandbox: Optional[str] = None,
@@ -1490,8 +1561,35 @@ class RunManager:
 
         with self._lock:
             existing_turn = self._active_turns.get(run_id)
-            if existing_turn is not None and not existing_turn.done:
-                return self._build_running_snapshot(run_id, existing_turn)
+        if existing_turn is not None and not existing_turn.done:
+            # If an interrupt is currently settling, wait briefly so an immediate retry isn't dropped.
+            if existing_turn.interrupting:
+                deadline = time.monotonic() + 2.5
+                with existing_turn.cond:
+                    while not existing_turn.done:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        existing_turn.cond.wait(timeout=min(rem, 0.25))
+            if not existing_turn.done:
+                # Never silently drop a follow-up prompt sent to a running subagent:
+                # auto-route via live turn/steer (matching native Antigravity send_message).
+                clean_msg = (prompt or "").strip()
+                if clean_msg and not existing_turn.interrupting:
+                    boot_deadline = time.monotonic() + 1.0
+                    while not existing_turn.turn_id and not existing_turn.done and time.monotonic() < boot_deadline:
+                        time.sleep(0.03)
+                    if not existing_turn.done and existing_turn.turn_id:
+                        steer_res = self.steer(run_id, action="steer", message=clean_msg, source=prompt_source)
+                        if steer_res.get("ok"):
+                            snap = self._build_running_snapshot(run_id, existing_turn)
+                            snap["status"] = "steered"
+                            snap["steered"] = True
+                            snap["steer_result"] = steer_res
+                            return snap
+                snap = self._build_running_snapshot(run_id, existing_turn)
+                snap["busy_rejected"] = True
+                return snap
 
         # Find or resolve stage (stage_id optional in default subagent mode)
         stage_ids = [s["stage_id"] for s in meta["stages"]]
@@ -1503,9 +1601,11 @@ class RunManager:
         effective_sandbox = normalize_sandbox_mode(sandbox or meta.get("sandbox") or "workspace-write")
         effective_approval = _normalize_approval_policy(meta.get("approval_policy") or "never")
         effective_model = model or meta.get("model")
+        # Non-sticky per-turn reasoning_effort: applies only to this turn without mutating meta["reasoning_effort"]
         effective_effort = reasoning_effort or meta.get("reasoning_effort")
         cwd = meta["cwd"]
         thread_id = meta.get("thread_id")
+        dev_instructions = _developer_instructions_for_role(role or str(meta.get("role") or "")) if prompt_source == "gemini" else None
 
         # Optional parent Antigravity step x~xxx context handoff (strictly opt-in)
         parent_ctx_block = ""
@@ -1515,6 +1615,7 @@ class RunManager:
             if bound_cid:
                 parent_ctx_block = build_parent_steps_context(bound_cid, clean_parent_steps)
         dispatched_prompt = f"{parent_ctx_block}\n\n{prompt}" if parent_ctx_block else prompt
+        clean_images = [str(p).strip() for p in (images or []) if str(p or "").strip()]
 
         # Mark running and append prompt BEFORE potentially slow thread_start/resume
         # so the UI renders the user bubble and live indicator in <15ms.
@@ -1524,8 +1625,6 @@ class RunManager:
             nonlocal round_num
             if effective_model:
                 m["model"] = effective_model
-            if effective_effort:
-                m["reasoning_effort"] = effective_effort
             m["status"] = "running"
             m["active_stage_id"] = stage_id
             m["active_focus"] = "Starting Codex…" if not thread_id else f"Starting {stage_id}…"
@@ -1562,6 +1661,7 @@ class RunManager:
                 "effort": effective_effort,
                 "sandbox": effective_sandbox,
                 "parent_steps": clean_parent_steps if parent_ctx_block else "",
+                "images": clean_images,
             },
             status="completed",
         )
@@ -1572,12 +1672,21 @@ class RunManager:
             nonlocal thread_id, effective_model
             try:
                 if not thread_id:
-                    start_res = self.client.thread_start(
-                        cwd=cwd,
-                        sandbox=effective_sandbox,
-                        model=effective_model,
-                        approval_policy=effective_approval,
-                    )
+                    try:
+                        start_res = self.client.thread_start(
+                            cwd=cwd,
+                            sandbox=effective_sandbox,
+                            model=effective_model,
+                            approval_policy=effective_approval,
+                            developer_instructions=dev_instructions,
+                        )
+                    except TypeError:
+                        start_res = self.client.thread_start(
+                            cwd=cwd,
+                            sandbox=effective_sandbox,
+                            model=effective_model,
+                            approval_policy=effective_approval,
+                        )
                     thread_id = start_res["thread_id"]
                     if not effective_model and start_res.get("model"):
                         effective_model = start_res["model"]
@@ -1591,23 +1700,45 @@ class RunManager:
                         ),
                     )
                 else:
-                    self.client.thread_resume(
+                    try:
+                        self.client.thread_resume(
+                            thread_id=thread_id,
+                            cwd=cwd,
+                            sandbox=effective_sandbox,
+                            model=effective_model,
+                            approval_policy=effective_approval,
+                            developer_instructions=dev_instructions,
+                        )
+                    except TypeError:
+                        self.client.thread_resume(
+                            thread_id=thread_id,
+                            cwd=cwd,
+                            sandbox=effective_sandbox,
+                            model=effective_model,
+                            approval_policy=effective_approval,
+                        )
+
+                try:
+                    turn_res = self.client.turn_start(
                         thread_id=thread_id,
+                        text=dispatched_prompt,
                         cwd=cwd,
-                        sandbox=effective_sandbox,
                         model=effective_model,
+                        effort=effective_effort,
+                        sandbox=effective_sandbox,
+                        approval_policy=effective_approval,
+                        images=clean_images or None,
+                    )
+                except TypeError:
+                    turn_res = self.client.turn_start(
+                        thread_id=thread_id,
+                        text=dispatched_prompt,
+                        cwd=cwd,
+                        model=effective_model,
+                        effort=effective_effort,
+                        sandbox=effective_sandbox,
                         approval_policy=effective_approval,
                     )
-
-                turn_res = self.client.turn_start(
-                    thread_id=thread_id,
-                    text=dispatched_prompt,
-                    cwd=cwd,
-                    model=effective_model,
-                    effort=effective_effort,
-                    sandbox=effective_sandbox,
-                    approval_policy=effective_approval,
-                )
             except Exception as exc:
                 self._abort_turn_start(run_id, stage_id, round_num, turn_state, str(exc))
                 if wait_sec > 0:
@@ -1927,18 +2058,42 @@ class RunManager:
     # Mid-Turn Steer, Interrupt & Human Early Approval
     # ------------------------------------------------------------------
 
+    def list_subagents(self, conversation_id: str = "", limit: int = 12) -> dict[str, Any]:
+        """List Codex subagent sessions scoped to `conversation_id` (native manage_subagents list parity)."""
+        cid = (conversation_id or "").strip()
+        runs = self.store.list_runs(limit=limit, conversation_id=(cid or None), include_archived=False)
+        items = []
+        for r in runs:
+            rid = r["run_id"]
+            items.append(
+                {
+                    "run_id": rid,
+                    "title": r.get("title", ""),
+                    "status": r.get("status", ""),
+                    "active_focus": r.get("active_focus", ""),
+                    "steps": self.store.latest_seq(rid),
+                    "transcript_path": str(self.store.transcript_path(rid)),
+                    "thread_id": r.get("thread_id"),
+                }
+            )
+        return {"ok": True, "action": "list", "conversation_id": cid, "subagents": items}
+
     def steer(
         self,
         run_id: str,
         action: str = "steer",
         message: str = "",
         source: str = "gemini",
+        conversation_id: str = "",
     ) -> dict[str, Any]:
+        act = str(action or "steer").strip().lower()
+        if act == "list":
+            return self.list_subagents(conversation_id=conversation_id)
+
         meta = self.store.load_meta(run_id)
         if meta is None:
             raise KeyError(f"Unknown run_id: {run_id}")
 
-        act = str(action or "steer").strip().lower()
         thread_id = meta.get("thread_id")
         stage_id = meta.get("active_stage_id")
         round_num = int(meta.get("active_round") or 0)
@@ -1950,6 +2105,25 @@ class RunManager:
         if act == "approve_now":
             return self._approve_now(run_id, stage_id, round_num, message, thread_id, turn_id, turn_state)
 
+        if act == "compact":
+            if not thread_id:
+                return {"ok": False, "action": "compact", "run_id": run_id, "error": "Run has no thread_id to compact."}
+            if not hasattr(self.client, "thread_compact_start"):
+                return {"ok": False, "action": "compact", "run_id": run_id, "error": "Client does not support thread/compact/start."}
+            res = self.client.thread_compact_start(thread_id)
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "compaction",
+                "Requested context compaction",
+                {"source": source, "thread_id": thread_id},
+                turn_id=turn_id,
+                status="completed",
+            )
+            self.store.update_meta(run_id, lambda m: m.__setitem__("active_focus", "Compacting context…"))
+            return {"ok": True, "action": "compact", "run_id": run_id, "thread_id": thread_id, "result": res}
+
         if not thread_id or not turn_id or (turn_state is not None and turn_state.done):
             return {
                 "ok": False,
@@ -1959,6 +2133,8 @@ class RunManager:
             }
 
         if act == "interrupt":
+            if turn_state is not None:
+                turn_state.interrupting = True
             self._cancel_pending_approvals(run_id)
             res = self.client.turn_interrupt(thread_id=thread_id, turn_id=turn_id)
             self.store.append_event(
@@ -2273,10 +2449,16 @@ class RunManager:
             meta = self._maybe_backfill_token_usage(resolved, meta)
         if meta and meta.get("cwd"):
             default_cwd = str(meta["cwd"])
-        events = self.store.load_events(resolved, since_seq=int(since_seq or 0))
-        # Trim very large command outputs in bulk polling payload (UI can expand via forge_app_read_event)
-        compact_events = [self._compact_event_for_ui(ev) for ev in events]
-        stream_seq, live_items = self.store.get_live_snapshot(resolved)
+        if lite:
+            # Inline cards only need run metadata + seq counters — never serialize full events/live_items!
+            compact_events = []
+            stream_seq, _ = self.store.get_live_snapshot(resolved)
+            live_items = []
+        else:
+            events = self.store.load_events(resolved, since_seq=int(since_seq or 0))
+            # Trim large command outputs in bulk polling payload (UI expands lazily via forge_app_read_event)
+            compact_events = [self._compact_event_for_ui(ev) for ev in events]
+            stream_seq, live_items = self.store.get_live_snapshot(resolved)
 
         res_full: dict[str, Any] = {
             "has_run": True,
@@ -2310,11 +2492,11 @@ class RunManager:
             return ev
         payload = ev.get("payload") or {}
         out = str(payload.get("output") or "")
-        if len(out) <= 12000:
+        if len(out) <= 1200:
             return ev
         cloned = dict(ev)
         cp = dict(payload)
-        cp["output"] = out[:4000] + "\n… [truncated — click Load Full Output] …\n" + out[-6000:]
+        cp["output"] = out[:600] + "\n… [truncated — click Load Full Output] …\n" + out[-600:]
         cp["output_truncated"] = True
         cp["output_total_chars"] = len(out)
         cloned["payload"] = cp
@@ -2454,6 +2636,62 @@ class RunManager:
     # ------------------------------------------------------------------
 
     def handle_notification(self, method: str, params: dict[str, Any]) -> None:
+        if method == "codex-forge/processExited":
+            msg = str(params.get("message") or f"codex app-server exited (code={params.get('returncode')})")
+            with self._lock:
+                active_entries = [
+                    (rid, ts) for rid, ts in list(self._active_turns.items()) if not ts.done
+                ]
+            for active_rid, ts in active_entries:
+                self._cancel_pending_approvals(active_rid)
+                self.store.clear_live_items(active_rid)
+                self.store.append_event(
+                    active_rid,
+                    ts.stage_id,
+                    ts.round_num,
+                    "error",
+                    f"Codex crashed: {msg[:140]}",
+                    {"message": msg, "returncode": params.get("returncode")},
+                    turn_id=ts.turn_id,
+                    status="failed",
+                )
+                meta_cur = self.store.load_meta(active_rid) or {}
+                receipt = self.store.build_verification_receipt(
+                    active_rid,
+                    ts.stage_id,
+                    ts.round_num,
+                    str(meta_cur.get("cwd") or ""),
+                    turn_status="failed",
+                    duration_ms=max(0, now_ms() - ts.started_at_ms),
+                    token_usage=meta_cur.get("token_usage"),
+                )
+                self.store.append_event(
+                    active_rid,
+                    ts.stage_id,
+                    ts.round_num,
+                    "receipt",
+                    "Turn failed (codex app-server exited)",
+                    receipt,
+                    turn_id=ts.turn_id,
+                    status="failed",
+                )
+                self.store.update_meta(
+                    active_rid,
+                    lambda m, s=ts.stage_id: (
+                        m.__setitem__("status", "failed"),
+                        m.__setitem__("active_turn_id", None),
+                        m.__setitem__("active_focus", "Codex exited unexpectedly"),
+                        [st.__setitem__("status", "failed") for st in (m.get("stages") or []) if st.get("stage_id") == s],
+                    ),
+                )
+                with ts.cond:
+                    ts.done = True
+                    ts.turn_status = "failed"
+                    ts.error_message = msg
+                    ts.receipt = receipt
+                    ts.cond.notify_all()
+            return
+
         if method == "account/rateLimits/updated":
             self._merge_rate_limits_notification(params)
             return
@@ -2688,6 +2926,58 @@ class RunManager:
                 turn_id=turn_id,
                 status="failed",
             )
+            return
+
+        if method == "thread/compacted":
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "compaction",
+                "Compacted conversation context",
+                {"thread_id": thread_id, "raw": params},
+                turn_id=turn_id,
+                status="completed",
+            )
+            self._set_focus(run_id, "Context compacted")
+            return
+
+        if method == "model/rerouted":
+            new_model = str(params.get("toModel") or params.get("model") or "").strip()
+            reason = str(params.get("reason") or "Model rerouted").strip()
+            if new_model:
+                self.store.update_meta(run_id, lambda m: m.__setitem__("model", new_model))
+            self.store.append_event(
+                run_id,
+                stage_id,
+                round_num,
+                "warning",
+                f"Model rerouted -> {new_model or '?'} ({reason[:80]})",
+                {"to_model": new_model, "reason": reason},
+                turn_id=turn_id,
+                status="completed",
+            )
+            return
+
+        if method == "warning":
+            wmsg = str(params.get("message") or params.get("warning") or "").strip()
+            if wmsg:
+                self.store.append_event(
+                    run_id,
+                    stage_id,
+                    round_num,
+                    "warning",
+                    wmsg[:160],
+                    {"message": wmsg},
+                    turn_id=turn_id,
+                    status="completed",
+                )
+            return
+
+        if method == "item/mcpToolCall/progress":
+            pmsg = str(params.get("message") or "").strip()
+            if pmsg:
+                self._set_focus(run_id, pmsg[:64])
             return
 
         if method == "turn/completed":

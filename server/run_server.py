@@ -78,9 +78,10 @@ def _summarize_prompt_line(prompt: str, limit: int = 88) -> str:
 def _format_receipt_markdown(res: dict[str, Any]) -> str:
     """Format a compact, high-signal text summary for Gemini without dumping raw logs."""
     status = res.get("status", "")
-    if status == "running":
+    if status in ("running", "steered"):
+        badge = "STEERED LIVE" if status == "steered" else "LAUNCHED"
         lines = [
-            f"[Codex Subagent · LAUNCHED] run_id={res['run_id']} stage={res['stage_id']} round={res['round']}",
+            f"[Codex Subagent · {badge}] run_id={res['run_id']} stage={res['stage_id']} round={res['round']}",
             f"thread_id: {res.get('thread_id') or '-'} | elapsed: {res.get('elapsed_sec', 0)}s | focus: {res.get('active_focus', '')}",
         ]
         ws_mode = str(res.get("workspace_mode") or "inherit")
@@ -240,6 +241,20 @@ class CodexForgeMcpServer:
                         "conversation_id": {
                             "type": "string",
                             "description": "Current Antigravity Conversation ID from <user_information> so this Codex subagent is strictly scoped to (and archived with) this conversation.",
+                        },
+                        "role": {
+                            "type": "string",
+                            "enum": ["builder", "explorer", "reviewer"],
+                            "description": "Optional role preset: 'builder' (default write), 'explorer' or 'reviewer' (read-only + medium effort + concise review instructions).",
+                        },
+                        "fork_from_run_id": {
+                            "type": "string",
+                            "description": "Optional existing run_id to fork via Codex thread/fork into a new parallel subagent branch.",
+                        },
+                        "images": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional local image file paths (screenshots/mockups) attached to this turn via Codex localImage input.",
                         },
                         "parent_steps": {
                             "type": "string",
@@ -415,16 +430,16 @@ class CodexForgeMcpServer:
             },
             {
                 "name": "forge_steer",
-                "title": "Steer or Interrupt Active Codex Turn",
-                "description": "Send a live turn/steer course-correction message or turn/interrupt hard stop to a running Codex turn.",
+                "title": "Steer, Interrupt, Compact, or List Codex Subagents",
+                "description": "Control active Codex turns (`steer`, `interrupt`), compact context (`compact`), or list runs in the current conversation (`list`).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "run_id": {"type": "string"},
-                        "action": {"type": "string", "enum": ["steer", "interrupt"], "default": "steer"},
+                        "run_id": {"type": "string", "description": "Target run_id (optional when action='list')."},
+                        "conversation_id": {"type": "string", "description": "Current Antigravity Conversation ID (used for scoping / action='list')."},
+                        "action": {"type": "string", "enum": ["steer", "interrupt", "compact", "list"], "default": "steer"},
                         "message": {"type": "string", "default": ""},
                     },
-                    "required": ["run_id"],
                 },
             },
             {
@@ -718,6 +733,9 @@ class CodexForgeMcpServer:
                 stage_id=str(args.get("stage_id") or ""),
                 title=str(args.get("title") or ""),
                 cwd=str(args.get("cwd") or ""),
+                role=str(args.get("role") or ""),
+                fork_from_run_id=str(args.get("fork_from_run_id") or ""),
+                images=list(args.get("images") or []) if isinstance(args.get("images"), list) else None,
                 workspace=args.get("workspace"),
                 conversation_id=cid,
                 parent_steps=str(args.get("parent_steps") or ""),
@@ -943,12 +961,16 @@ class CodexForgeMcpServer:
             }
 
         if name == "forge_steer":
-            self.manager._assert_run_accessible(str(args["run_id"]), conversation_id=cid, allow_archived=False)
+            act = str(args.get("action") or "steer").strip().lower()
+            req_rid = str(args.get("run_id") or "").strip()
+            if act != "list":
+                self.manager._assert_run_accessible(req_rid, conversation_id=cid, allow_archived=False)
             res = self.manager.steer(
-                run_id=str(args["run_id"]),
-                action=str(args.get("action") or "steer"),
+                run_id=req_rid,
+                action=act,
                 message=str(args.get("message") or ""),
                 source="gemini",
+                conversation_id=cid,
             )
             return {
                 "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],

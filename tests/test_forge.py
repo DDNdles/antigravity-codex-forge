@@ -440,7 +440,9 @@ class CodexForgeTests(unittest.TestCase):
         self.assertEqual(len(self.client.thread_starts), 1)
         self.assertEqual(sc2["run"]["mode"], "subagent")
         self.assertEqual(sc2["run"]["status"], "completed")
-        self.assertEqual(sc2["run"]["reasoning_effort"], "max")
+        # Per-turn reasoning_effort override applies to this turn without mutating sticky run default
+        self.assertEqual(self.client.turns_started[-1]["effort"], "max")
+        self.assertNotEqual(sc2["run"]["reasoning_effort"], "max")
 
         # 3. Registered model list never includes Gemini and set_config persists cleanly
         reg = self.manager.get_registered_models()
@@ -1479,6 +1481,132 @@ class CodexForgeTests(unittest.TestCase):
         )
         self.assertIn("[Verification Receipt]", out_wait)
         self.assertIn("transcript:", out_wait)
+
+    def test_v0115_p0_reliability_payload_diet_and_codex_v2_features(self) -> None:
+        from server.conversation_sync import sync_runs_archive_on_disk
+        from server.wait_run import wait_for_run_round
+
+        # Track developer_instructions, fork, compact, images on mock client
+        dev_inst_seen: list[str] = []
+        forked_from: list[str] = []
+        compacted_threads: list[str] = []
+        images_seen: list[list[str]] = []
+
+        orig_start = self.client.thread_start
+        def _wrapped_start(*args, **kwargs):
+            if kwargs.get("developer_instructions"):
+                dev_inst_seen.append(kwargs["developer_instructions"])
+            kwargs.pop("developer_instructions", None)
+            return orig_start(*args, **kwargs)
+        self.client.thread_start = _wrapped_start  # type: ignore[method-assign]
+
+        def _fake_fork(thread_id, **kwargs):
+            forked_from.append(thread_id)
+            return {"thread_id": f"{thread_id}-fork1", "model": kwargs.get("model") or "gpt-5.4"}
+        self.client.thread_fork = _fake_fork  # type: ignore[attr-defined]
+
+        def _fake_compact(thread_id):
+            compacted_threads.append(thread_id)
+            return {"ok": True}
+        self.client.thread_compact_start = _fake_compact  # type: ignore[attr-defined]
+
+        orig_turn_start = self.client.turn_start
+        def _wrapped_turn_start(*args, **kwargs):
+            if kwargs.get("images"):
+                images_seen.append(list(kwargs["images"]))
+            kwargs.pop("images", None)
+            return orig_turn_start(*args, **kwargs)
+        self.client.turn_start = _wrapped_turn_start  # type: ignore[method-assign]
+
+        # 1. Busy-turn forge_invoke auto-steers instead of silently dropping the 2nd prompt
+        self.client.turn_delay_sec = 0.4
+        r1 = self.manager.invoke_subagent("Turn 1 work", cwd=str(self.work_dir), conversation_id="conv-15")
+        rid = r1["run_id"]
+        time.sleep(0.08)
+        r2 = self.manager.invoke_subagent("Course correct now", run_id=rid, conversation_id="conv-15")
+        self.assertEqual(r2["status"], "steered")
+        self.assertTrue(r2.get("steered"))
+        self.assertTrue(any("Course correct now" in str(s) for s in self.client.steers))
+        self.assertTrue(dev_inst_seen)
+        self.assertIn("YAGNI", dev_inst_seen[0])
+        wait_for_run_round(self.store.data_dir, rid, "stage-1", 1, poll_sec=0.02)
+
+        # 2. Non-sticky per-turn reasoning_effort + multimodal images
+        img_file = self.work_dir / "ui.png"
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.client.turn_delay_sec = 0.03
+        self.manager.update_run_config(rid, reasoning_effort="medium")
+        rh = self.manager.invoke_subagent(
+            "Hard debug with image", run_id=rid, conversation_id="conv-15", reasoning_effort="high", images=[str(img_file)]
+        )
+        wait_for_run_round(self.store.data_dir, rid, "stage-1", rh["round"], poll_sec=0.02)
+        self.assertEqual(self.manager.get_run(rid)["reasoning_effort"], "medium")  # NOT overwritten to 'high'!
+        self.assertEqual(images_seen[-1], [str(img_file)])
+
+        # 3. Role preset ('explorer' -> read-only + medium), fork_from_run_id, compact & list
+        rf = self.manager.invoke_subagent(
+            "Inspect bug branch", cwd=str(self.work_dir), conversation_id="conv-15",
+            role="explorer", fork_from_run_id=rid,
+        )
+        fork_rid = rf["run_id"]
+        wait_for_run_round(self.store.data_dir, fork_rid, "stage-1", 1, poll_sec=0.02)
+        fmeta = self.manager.get_run(fork_rid)
+        self.assertEqual(fmeta["sandbox"], "read-only")
+        self.assertEqual(fmeta["reasoning_effort"], "medium")
+        self.assertTrue(forked_from)
+
+        comp_res = self.manager.steer(rid, action="compact", conversation_id="conv-15")
+        self.assertTrue(comp_res["ok"])
+        self.assertTrue(compacted_threads)
+
+        list_res = self.manager.steer("", action="list", conversation_id="conv-15")
+        self.assertTrue(list_res["ok"])
+        self.assertGreaterEqual(len(list_res["subagents"]), 2)
+
+        # 4. Payload diet: lite=True returns empty events/live_items; full truncates >1200-char cmd output
+        self.store.append_event(rid, "stage-1", 1, "command", "Big cmd", {"command": "echo hi", "exit_code": 0, "output": "x" * 5000})
+        st_lite = self.manager.get_app_state(run_id=rid, since_seq=0, lite=True, conversation_id="conv-15")
+        self.assertEqual(st_lite["events"], [])
+        self.assertEqual(st_lite["live_items"], [])
+        st_full = self.manager.get_app_state(run_id=rid, since_seq=0, lite=False, conversation_id="conv-15")
+        big_evs = [e for e in st_full["events"] if e.get("summary") == "Big cmd"]
+        self.assertTrue(big_evs and big_evs[0]["payload"].get("output_truncated"))
+        self.assertLess(len(big_evs[0]["payload"]["output"]), 1400)
+
+        # 5. Mid-turn codex app-server crash notification wakes waiter & marks turn failed (no hang!)
+        self.client.turn_delay_sec = 5.0
+        rc = self.manager.invoke_subagent("Will crash", cwd=str(self.work_dir), conversation_id="conv-15")
+        crash_rid = rc["run_id"]
+        time.sleep(0.05)
+        # Running session MUST NOT be archived by transient archive sync
+        changed_arch = sync_runs_archive_on_disk(self.store.data_dir, query_fn=lambda _c: True)
+        self.assertNotIn(crash_rid, changed_arch)
+        self.manager.handle_notification("codex-forge/processExited", {"returncode": -9, "message": "codex crashed"})
+        crash_wait = wait_for_run_round(self.store.data_dir, crash_rid, "stage-1", 1, poll_sec=0.02)
+        self.assertIn("turn_status=failed", crash_wait)
+        self.assertEqual(self.manager.get_run(crash_rid)["status"], "failed")
+
+        # 6. Codex v2 notifications: model/rerouted & thread/compacted
+        tid = self.manager.get_run(rid)["thread_id"]
+        self.manager.handle_notification("model/rerouted", {"threadId": tid, "toModel": "gpt-5.4-mini", "reason": "capacity"})
+        self.assertEqual(self.manager.get_run(rid)["model"], "gpt-5.4-mini")
+        self.manager.handle_notification("thread/compacted", {"threadId": tid})
+
+        # 7. UTF-8 / Chinese filename fidelity in workspace="share" apply
+        repo = Path(self.tmp.name) / "utf8_repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True, capture_output=True)
+        (repo / "base.txt").write_text("ok\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        ws_run = self.manager.create_run("UTF8 WS", str(repo), "Goal", ["S1"], workspace="share", conversation_id="conv-15")
+        (Path(ws_run["cwd"]) / "中文测试.txt").write_text("你好\n", encoding="utf-8")
+        ap = self.manager.manage_workspace(ws_run["run_id"], action="apply", conversation_id="conv-15")
+        self.assertTrue(ap["ok"])
+        self.assertTrue((repo / "中文测试.txt").is_file())
+        self.manager.manage_workspace(ws_run["run_id"], action="cleanup", conversation_id="conv-15")
 
 
 if __name__ == "__main__":

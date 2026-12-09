@@ -288,11 +288,14 @@ class CodexAppServerClient:
             self._fail_pending_requests(proc)
 
     def _fail_pending_requests(self, proc: subprocess.Popen[bytes]) -> None:
+        rc = proc.poll()
         tail = " | ".join(list(self._stderr_tail)[-5:])
         err = AppServerError(
-            f"codex app-server exited unexpectedly (code={proc.poll()}). {tail}".strip()
+            f"codex app-server exited unexpectedly (code={rc}). {tail}".strip()
         )
+        was_closed = False
         with self._lock:
+            was_closed = self._closed
             if self._proc is proc:
                 self._initialized = False
                 self._loaded_threads.clear()
@@ -302,6 +305,14 @@ class CodexAppServerClient:
         for _, fut in pending_items:
             if not fut.done():
                 fut.set_exception(err)
+        if not was_closed and self._on_notification is not None:
+            try:
+                self._on_notification(
+                    "codex-forge/processExited",
+                    {"returncode": rc, "stderr_tail": tail, "message": str(err)},
+                )
+            except Exception:
+                pass
 
     def _dispatch_incoming(self, msg: dict[str, Any]) -> None:
         has_id = "id" in msg and msg["id"] is not None
@@ -518,6 +529,7 @@ class CodexAppServerClient:
         sandbox: Optional[str] = None,
         model: Optional[str] = None,
         approval_policy: str = "never",
+        developer_instructions: Optional[str] = None,
     ) -> dict[str, Any]:
         self.ensure_started()
         with self._lock:
@@ -535,6 +547,8 @@ class CodexAppServerClient:
             params["sandbox"] = normalize_sandbox_mode(sandbox)
         if model:
             params["model"] = model
+        if developer_instructions:
+            params["developerInstructions"] = developer_instructions
 
         res = self._send_request("thread/resume", params, timeout=60.0)
         with self._lock:
@@ -546,6 +560,51 @@ class CodexAppServerClient:
             "raw": res,
         }
 
+    def thread_fork(
+        self,
+        thread_id: str,
+        *,
+        cwd: Optional[str] = None,
+        sandbox: Optional[str] = None,
+        model: Optional[str] = None,
+        approval_policy: str = "never",
+        developer_instructions: Optional[str] = None,
+        last_turn_id: Optional[str] = None,
+        ephemeral: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "threadId": thread_id,
+            "approvalPolicy": approval_policy,
+            "ephemeral": bool(ephemeral),
+        }
+        if cwd:
+            params["cwd"] = os.path.abspath(cwd)
+        if sandbox:
+            params["sandbox"] = normalize_sandbox_mode(sandbox)
+        if model:
+            params["model"] = model
+        if developer_instructions:
+            params["developerInstructions"] = developer_instructions
+        if last_turn_id:
+            params["lastTurnId"] = last_turn_id
+
+        res = self._send_request("thread/fork", params, timeout=60.0)
+        thread_obj = res.get("thread") if isinstance(res, dict) else {}
+        new_tid = thread_obj.get("id") if isinstance(thread_obj, dict) else None
+        if not new_tid:
+            raise AppServerError(f"thread/fork did not return thread.id: {res}")
+        with self._lock:
+            self._loaded_threads.add(new_tid)
+        return {
+            "thread_id": new_tid,
+            "model": res.get("model") if isinstance(res, dict) else None,
+            "raw": res,
+        }
+
+    def thread_compact_start(self, thread_id: str) -> dict[str, Any]:
+        res = self._send_request("thread/compact/start", {"threadId": thread_id}, timeout=60.0)
+        return res if isinstance(res, dict) else {"result": res}
+
     def turn_start(
         self,
         thread_id: str,
@@ -555,10 +614,16 @@ class CodexAppServerClient:
         effort: Optional[str] = None,
         sandbox: Optional[str] = None,
         approval_policy: str = "never",
+        images: Optional[list[str]] = None,
     ) -> dict[str, Any]:
+        inputs: list[dict[str, Any]] = [{"type": "text", "text": text, "text_elements": []}]
+        for img in images or []:
+            img_s = str(img or "").strip()
+            if img_s and os.path.isfile(img_s):
+                inputs.append({"type": "localImage", "path": os.path.abspath(img_s)})
         params: dict[str, Any] = {
             "threadId": thread_id,
-            "input": [{"type": "text", "text": text, "text_elements": []}],
+            "input": inputs,
             "approvalPolicy": approval_policy,
         }
         if cwd:

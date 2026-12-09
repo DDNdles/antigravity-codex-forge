@@ -706,7 +706,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.14" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.15" }, {});
     this.setupSdkHandlers();
   }
 

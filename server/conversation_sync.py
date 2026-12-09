@@ -112,6 +112,7 @@ def build_parent_steps_context(
     seen_files: set[str] = set()
     files_edited: list[str] = []
     seen_edited: set[str] = set()
+    cmd_errors: list[str] = []
     planner_notes: list[str] = []
     matched_steps: list[int] = []
 
@@ -131,6 +132,13 @@ def build_parent_steps_context(
             txt = _extract_user_request_text(str(obj.get("content") or ""))
             if txt and not txt.startswith("/compact"):
                 user_reqs.append(f"[step {step_num}] {txt[:500]}")
+        elif stype == "GENERIC":
+            content = str(obj.get("content") or "")
+            if "Command exited with code " in content and "Command exited with code 0" not in content:
+                m_err = re.search(r"Command exited with code \d+.*", content, re.DOTALL)
+                if m_err:
+                    snippet = " ".join(m_err.group(0).split())[:200]
+                    cmd_errors.append(f"[step {step_num}] {snippet}")
         elif stype == "PLANNER_RESPONSE":
             for tc in obj.get("tool_calls") or []:
                 if not isinstance(tc, dict):
@@ -170,6 +178,9 @@ def build_parent_steps_context(
     if files_edited:
         parts.append("Parent already edited/created:")
         parts.extend(f"- {fp}" for fp in files_edited[:12])
+    if cmd_errors:
+        parts.append("Parent command errors observed:")
+        parts.extend(f"- {ce}" for ce in cmd_errors[-4:])
     if planner_notes:
         parts.append("Parent planning & decisions:")
         parts.extend(f"- {n}" for n in planner_notes[-6:])
@@ -332,7 +343,15 @@ def sync_runs_archive_on_disk(
             continue
         cur_arch = bool(meta.get("archived", False))
         reason = str(meta.get("archived_reason") or "")
+        # Never auto-archive an actively running session mid-turn, or a brand-new live
+        # session (<60s grace) in case ConversationService transiently returns 404.
         if is_arch and not cur_arch:
+            status_val = str(meta.get("status") or "").strip().lower()
+            created_ms = int(meta.get("created_at_ms") or 0)
+            age_ms = (int(time.time() * 1000) - created_ms) if created_ms > 0 else 999_999
+            using_live_ls = (query_fn is None or query_fn is query_conversation_archived)
+            if status_val == "running" or (using_live_ls and age_ms < 60_000):
+                continue
             meta["archived"] = True
             meta["archived_at"] = _iso_now()
             meta["archived_reason"] = "parent_conversation_archived"

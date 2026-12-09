@@ -14,10 +14,10 @@ Use local `codex app-server --stdio` through `codex-forge_forge` the exact same 
 
 ## Tools (`codex-forge_forge`)
 
-- **`forge_invoke`** *(primary)*: Launches a fresh persistent Codex subagent (omit `run_id`) or sends a follow-up / stage message on the same persistent `thread_id` (pass `run_id`, optional `stage_id`). Supports `workspace` isolation (`"inherit"`, `"share"`, `"branch"`), `reasoning_effort` (`"medium"` / `"high"`), and optional `parent_steps` (e.g. `"0-85"` or `"recent"`) to hand off parent Antigravity steps directly. Returns `run_id`, `transcript_path`, and `wait_command` immediately (<20ms).
+- **`forge_invoke`** *(primary)*: Launches a fresh persistent Codex subagent (omit `run_id`), forks an existing session (`fork_from_run_id`), or sends a follow-up / stage message on the same persistent `thread_id` (pass `run_id`; if a turn is already running, auto-routes via live `turn/steer` so prompts are never dropped). Supports `role` (`"builder"` | `"explorer"` | `"reviewer"`, with read-only + `medium` defaults for explorer/reviewer), `workspace` (`"inherit"` | `"share"` | `"branch"`), non-sticky per-turn `reasoning_effort`, `images` (`localImage` paths), and `parent_steps` (e.g. `"0-85"` or `"recent"`). Returns `run_id`, `transcript_path`, and `wait_command` immediately (<20ms).
 - **`forge_open_panel`**: Open or refresh the live `aux_pane` streaming side pane for `run_id`.
-- **`forge_steer`**: Send live mid-turn `steer` course corrections or `interrupt` to stop Codex immediately.
-- **`forge_workspace`**: Inspect (`status`), view net diff (`diff`), integrate edits back (`apply`), or delete (`cleanup`) an isolated `share`/`branch` workspace.
+- **`forge_steer`**: Control Codex turns (`steer`, `interrupt`), proactively compact context (`compact`), or list subagents in the current conversation (`list`).
+- **`forge_workspace`**: Inspect (`status`), view net diff (`diff`), integrate edits back (`apply`, UTF-8 safe), or delete (`cleanup`) an isolated `share`/`branch` workspace.
 
 ## Standard Subagent Workflow (Minimum Round-Trips)
 

@@ -304,18 +304,25 @@ def _git_delta_from_baseline(ws_root: Path, base_tree: str) -> tuple[list[dict[s
     if not cur_tree or not base_tree or cur_tree == base_tree:
         return ([], "")
 
-    ns = _run_git(ws_root, ["diff-tree", "-r", "--name-status", "--no-renames", base_tree, cur_tree], timeout=20)
+    ns = _run_git(
+        ws_root,
+        ["-c", "core.quotepath=false", "diff-tree", "-r", "--name-status", "--no-renames", "-z", base_tree, cur_tree],
+        timeout=20,
+    )
     changes: list[dict[str, str]] = []
-    if ns.returncode == 0:
-        for line in ns.stdout.splitlines():
-            parts = line.split("\t", 1)
-            if len(parts) == 2:
-                code, path = parts[0].strip(), parts[1].strip()
+    if ns.returncode == 0 and ns.stdout:
+        tokens = [t for t in ns.stdout.split("\0") if t]
+        idx = 0
+        while idx + 1 < len(tokens):
+            code = tokens[idx].strip()
+            path = tokens[idx + 1].strip()
+            idx += 2
+            if code and path:
                 changes.append({"status": code, "path": path})
 
-    diff_res = _run_git(ws_root, ["diff", "--binary", base_tree, cur_tree], timeout=30)
+    diff_res = _run_git(ws_root, ["-c", "core.quotepath=false", "diff", "--binary", base_tree, cur_tree], timeout=30)
     # Also compute clean text diff for human/model display
-    text_diff_res = _run_git(ws_root, ["diff", base_tree, cur_tree], timeout=30)
+    text_diff_res = _run_git(ws_root, ["-c", "core.quotepath=false", "diff", base_tree, cur_tree], timeout=30)
     diff_text = text_diff_res.stdout if text_diff_res.returncode == 0 else diff_res.stdout
     return (changes, diff_text or "")
 
