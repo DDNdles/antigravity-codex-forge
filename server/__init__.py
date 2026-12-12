@@ -1,3 +1,3 @@
 """Codex Forge MCP server package."""
 
-VERSION = "0.1.16"
+VERSION = "0.1.17"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Optional
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -969,6 +971,63 @@ class CodexForgeTests(unittest.TestCase):
         self.assertEqual((repo / "branch_only.txt").read_text(encoding="utf-8"), "from branch\n")
         self.manager.manage_workspace(branch_run["run_id"], "cleanup")
         self.assertFalse(branch_dir.exists())
+
+    def test_manual_panel_restores_parent_workspace_and_isolates_sibling_chats(self) -> None:
+        root = self.data_dir
+        nested = self.work_dir / "nested"
+        nested.mkdir()
+        first = self.manager.create_run("First", str(nested), conversation_id="parent-one")
+        second = self.manager.create_run("Second", str(self.work_dir), conversation_id="parent-two")
+        self.manager.create_run("Unrelated", str(root), conversation_id="parent-other")
+        database = sqlite3.connect(root / "conversation_summaries.db")
+        try:
+            database.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
+            database.execute("INSERT INTO conversation_summaries VALUES (?, ?)",
+                             ("parent-one", json.dumps([self.work_dir.as_uri()])))
+            database.commit()
+        finally:
+            database.close()
+        server = CodexForgeMcpServer(self.manager, ROOT / "ui/dist/app.html")
+        with patch.object(self.manager, "_host_root", return_value=root), \
+                patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": ""}), \
+                patch("server.run_manager.active_conversation", return_value="parent-one") as active:
+            state = server._call_tool("forge_open_panel", {})["structuredContent"]
+            self.assertEqual(state["run"]["run_id"], first["run_id"])
+            self.assertEqual(Path(state["workspace_cwd"]), self.work_dir)
+            self.assertEqual(Path(state["run"]["cwd"]), nested)
+            self.assertEqual([item["run_id"] for item in state["runs"]], [first["run_id"]])
+            active.return_value = ""
+            empty = server._call_tool("forge_open_panel", {})["structuredContent"]
+            self.assertFalse(empty["has_run"])
+            self.assertFalse(empty["runs"])
+            self.assertFalse(empty["workspace_cwd"])
+            browse = {"conversation_id": empty["conversation_id"], "workspace_cwd": str(self.work_dir),
+                      "browse_workspace": True, "include_runs": True}
+            history = server._call_tool("forge_app_state", browse)["structuredContent"]
+            self.assertFalse(history["has_run"])
+            self.assertEqual({item["run_id"] for item in history["runs"]}, {first["run_id"], second["run_id"]})
+            browse["conversation_id"] = "parent-one"
+            scoped = server._call_tool("forge_app_state", browse)["structuredContent"]
+            self.assertEqual([item["run_id"] for item in scoped["runs"]], [first["run_id"]])
+
+    def test_inline_session_link_opens_exact_run_and_checks_ownership(self) -> None:
+        server = CodexForgeMcpServer(self.manager, ROOT / "ui/dist/app.html")
+        run = self.manager.create_run("Target", str(self.work_dir), conversation_id="parent-one")
+        self.manager.create_run("Newer", str(self.work_dir), conversation_id="parent-one")
+        rid = run["run_id"]
+        args = {"action": "open_run", "run_id": rid, "conversation_id": "parent-one"}
+        result = server._call_tool("forge_app_user_action", args)["structuredContent"]
+        link = self.store.run_dir(rid) / f"{rid}.codexforge"
+        self.assertEqual(result["uri"], link.as_uri())
+        self.assertEqual(link.read_bytes(), b"")
+        request = {"file": {"name": link.name, "resourceUri": f"antigravity-file://viewer/{link.name}"}}
+        panel = server._call_tool("forge_app_view_run", request)["structuredContent"]
+        self.assertEqual((panel["view_mode"], panel["run_id"], panel["conversation_id"]), ("panel", rid, "parent-one"))
+        with self.assertRaises(PermissionError):
+            server._call_tool("forge_app_view_run", request, {"conversationId": "parent-two"})
+        self.store.update_meta(rid, lambda meta: meta.update(archived=True))
+        with self.assertRaises(PermissionError):
+            server._call_tool("forge_app_view_run", request)
 
     def test_focus_run_wakes_panel_and_sets_default_resolution(self) -> None:
         r1 = self.manager.create_run(title="First Run", cwd=str(self.work_dir))

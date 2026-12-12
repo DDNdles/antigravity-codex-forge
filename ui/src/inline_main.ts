@@ -9,7 +9,7 @@
 import type { RunMeta } from "./types";
 
 const PROTOCOL_VERSION = "2026-01-26";
-const APP_VERSION = "0.1.16";
+const APP_VERSION = "0.1.17";
 
 const MS = (d: string, size = 14, cls = "ag-ico") =>
   `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="${d}"/></svg>`;
@@ -210,6 +210,7 @@ class CodexInlineJumper {
     this.client.onHostContext = (ctx) => this.applyHostContext(ctx);
 
     this.client.onToolInput = (args) => {
+      if (typeof args.conversation_id === "string" && args.conversation_id.trim()) this.conversationId = args.conversation_id.trim();
       if (typeof args.stage_id === "string" && args.stage_id.trim()) this.stageId = args.stage_id.trim();
       if (typeof args.prompt === "string" && args.prompt.trim()) this.promptSummary = summaryLine(args.prompt);
       if (typeof args.run_id === "string" && args.run_id.trim() && !this.runId) this.runId = args.run_id.trim();
@@ -315,31 +316,28 @@ class CodexInlineJumper {
   }
 
   private async openInSidePane(): Promise<void> {
-    if (!this.runId) return;
-    let panelActive = false;
+    if (!this.runId) {
+      this.showHint(this.isZh() ? "等待 Codex 会话信息" : "Waiting for Codex session");
+      return;
+    }
     try {
-      const [focusResp] = await Promise.all([
-        this.client.callTool("forge_app_user_action", {
-          action: "focus_run",
-          run_id: this.runId,
-          ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
-        }),
-        this.client
-          .callTool("forge_open_panel", {
-            run_id: this.runId,
-            ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
-          })
-          .catch(() => null),
-      ]);
-      panelActive = Boolean(focusResp?.structuredContent?.panel_active);
+      const result = await this.client.callTool("forge_app_user_action", {
+        action: "open_run",
+        run_id: this.runId,
+        ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
+      });
+      const target = result?.structuredContent;
+      if (!target?.uri) {
+        this.showHint(target?.error || (this.isZh() ? "无法定位会话" : "Session unavailable"));
+        return;
+      }
+      const response = await this.client.request("com.google.antigravity/toggle-aux-pane", {
+        tabType: "fileView", uri: target.uri,
+      });
+      if (!response?.isError) return;
     } catch {
-      // ignore transient error
     }
-    if (panelActive) {
-      this.showHint(this.isZh() ? "已在右侧面板展开" : "Opened in side pane");
-    } else {
-      this.showHint(this.isZh() ? "已定位 · 点击右侧 + 打开 Codex Forge" : "Focused · Open Codex Forge in side pane");
-    }
+    this.showHint(this.isZh() ? "请从右侧 + 打开 Codex Forge" : "Open Codex Forge from the side pane +");
   }
 
   private isRoundRunning(): boolean {

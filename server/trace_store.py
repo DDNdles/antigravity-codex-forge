@@ -528,7 +528,7 @@ class TraceStore:
 
     def list_runs(
         self,
-        limit: int = 50,
+        limit: Optional[int] = 50,
         *,
         conversation_id: Optional[str] = None,
         include_archived: bool = False,
@@ -566,6 +566,7 @@ class TraceStore:
                             "archived": is_arch,
                             "title": meta.get("title", ""),
                             "cwd": meta.get("cwd", ""),
+                            "workspace_parent_cwd": meta.get("workspace_parent_cwd", ""),
                             "workspace_mode": meta.get("workspace_mode", "inherit"),
                             "status": meta.get("status", "created"),
                             "active_stage_id": meta.get("active_stage_id"),

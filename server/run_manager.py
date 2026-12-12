@@ -37,7 +37,9 @@ from .trace_store import (
 )
 from .wait_run import build_wait_command
 from .conversation_sync import (
+    active_conversation,
     build_parent_steps_context,
+    conversation_workspaces,
     is_real_conversation_id,
     query_conversation_archived,
     sync_runs_archive_on_disk,
@@ -2368,6 +2370,34 @@ class RunManager:
     # Frontend State Snapshot (0 Model Tokens, Push-Grade Long-Poll Streaming)
     # ------------------------------------------------------------------
 
+    def _host_root(self) -> Optional[Path]:
+        base = self.store.data_dir.resolve().parent
+        return base.parent if base.name == "plugin_data" else None
+
+    def _panel_context(self, cid: str, workspace: str) -> tuple[str, str]:
+        root = self._host_root()
+        if root and not cid:
+            cid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip() or active_conversation(root)
+        if root and cid and not workspace:
+            uris = conversation_workspaces(root, {cid}).get(cid, [])
+            if uris:
+                workspace = _file_uri_to_path(uris[0])
+        return cid, workspace
+
+    def _workspace_runs(self, workspace: str) -> list[dict[str, Any]]:
+        runs = self.store.list_runs(limit=None, include_archived=False)
+        root = self._host_root()
+        ids = {run["conversation_id"] for run in runs if is_real_conversation_id(run["conversation_id"])}
+        parents = conversation_workspaces(root, ids) if root else {}
+        key = os.path.normcase(os.path.normpath(workspace))
+        matches = []
+        for run in runs:
+            paths = [run["workspace_parent_cwd"], run["cwd"]]
+            paths.extend(_file_uri_to_path(uri) for uri in parents.get(run["conversation_id"], []))
+            if any(path and os.path.normcase(os.path.normpath(path)) == key for path in paths):
+                matches.append(run)
+        return matches[:50]
+
     def get_app_state(
         self,
         run_id: str = "",
@@ -2378,8 +2408,17 @@ class RunManager:
         lite: bool = False,
         conversation_id: str = "",
         strict_panel_scope: bool = False,
+        workspace_cwd: str = "",
+        browse_workspace: bool = False,
     ) -> dict[str, Any]:
         req_cid = (conversation_id or "").strip()
+        if strict_panel_scope and not lite and not req_cid.startswith("panel-"):
+            owner = req_cid
+            if run_id and not owner:
+                meta = self.store.load_meta_readonly(run_id)
+                owner = str((meta or {}).get("conversation_id") or "").strip()
+            if owner or not run_id:
+                req_cid, workspace_cwd = self._panel_context(owner, workspace_cwd)
         self.sync_archive_states(conversation_id=(req_cid or None), force=False)
 
         # Resolve effective conversation scope:
@@ -2433,17 +2472,17 @@ class RunManager:
         )
         projects_list = _read_antigravity_projects() if ((not lite) and (include_models or not resolved)) else None
 
-        default_cwd = os.getcwd()
+        default_cwd = workspace_cwd
         if not resolved:
             all_runs = (
                 runs_list
                 if runs_list is not None
                 else self.store.list_runs(limit=50, conversation_id=scope_cid, include_archived=False)
             )
-            if all_runs and all_runs[0].get("cwd"):
+            if browse_workspace and workspace_cwd and (scope_cid or "").startswith("panel-") and not lite:
+                all_runs = self._workspace_runs(workspace_cwd)
+            if not default_cwd and all_runs and all_runs[0].get("cwd"):
                 default_cwd = str(all_runs[0]["cwd"])
-            elif projects_list:
-                default_cwd = projects_list[0]["cwd"]
             res_empty: dict[str, Any] = {
                 "has_run": False,
                 "run": None,
@@ -2472,8 +2511,8 @@ class RunManager:
         meta = self.store.load_meta(resolved)
         if meta:
             meta = self._maybe_backfill_token_usage(resolved, meta)
-        if meta and meta.get("cwd"):
-            default_cwd = str(meta["cwd"])
+        if not default_cwd and meta:
+            default_cwd = str(meta.get("workspace_parent_cwd") or meta.get("cwd") or "")
         if lite:
             # Inline cards only need run metadata + seq counters — never serialize full events/live_items!
             compact_events = []

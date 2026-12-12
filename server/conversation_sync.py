@@ -10,10 +10,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from contextlib import closing
 from typing import Any, Callable, Optional
 
 
@@ -215,6 +217,57 @@ def _atomic_write_json(path: Path, data: Any) -> None:
 def is_real_conversation_id(cid: Optional[str]) -> bool:
     s = str(cid or "").strip()
     return bool(s) and not s.startswith("panel-")
+
+
+def active_conversation(root: Path) -> str:
+    """Use only a single live presence lock. Old lock files persist after closing."""
+    found = ""
+    try:
+        for path in (root / "presence").glob("*.lock"):
+            if not _SAFE_CID_RE.fullmatch(path.stem) or path.is_symlink():
+                continue
+            with path.open("rb", buffering=0) as handle:
+                if os.name == "nt":
+                    try:
+                        handle.read(1)
+                        continue
+                    except PermissionError:
+                        pass
+                else:
+                    import fcntl
+
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        continue
+                    except BlockingIOError:
+                        pass
+            if found:
+                return ""
+            found = path.stem
+    except OSError:
+        return ""
+    return found
+
+
+def conversation_workspaces(root: Path, ids: set[str]) -> dict[str, list[str]]:
+    """Read only workspace URIs for candidate parent conversations."""
+    database = root / "conversation_summaries.db"
+    if not ids or not database.is_file():
+        return {}
+    result = {}
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
+            for cid in ids:
+                row = conn.execute(
+                    "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?", (cid,)
+                ).fetchone()
+                if row:
+                    uris = json.loads(row[0] or "[]")
+                    if isinstance(uris, list):
+                        result[cid] = [uri for uri in uris if isinstance(uri, str) and uri.startswith("file://")]
+    except (sqlite3.Error, ValueError, TypeError):
+        return {}
+    return result
 
 
 def query_conversation_archived(

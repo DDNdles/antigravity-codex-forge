@@ -17,6 +17,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -29,7 +30,7 @@ if __package__ in (None, ""):
         sys.path.insert(0, _parent)
 
 from server import VERSION
-from server.run_manager import RunManager
+from server.run_manager import RunManager, _file_uri_to_path
 from server.trace_store import TraceStore
 from server.wait_run import format_receipt_markdown
 
@@ -466,6 +467,24 @@ class CodexForgeMcpServer:
             },
             # --- App-Only Tools (hidden from Gemini, 0 model context tokens) ---
             {
+                "name": "forge_app_view_run",
+                "title": "Codex Forge",
+                "description": "Open a local Codex Forge session in the side pane.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"file": {"type": "object", "properties": {
+                        "name": {"type": "string"}, "resourceUri": {"type": "string"},
+                    }, "required": ["name", "resourceUri"]}},
+                    "required": ["file"],
+                },
+                "_meta": {
+                    "ui": {"resourceUri": APP_URI, "visibility": ["app"]},
+                    "com.google.antigravity/ui": {"entrypoints": [
+                        {"type": "file", "title": "Codex Forge", "extensions": [".codexforge"]},
+                    ]},
+                },
+            },
+            {
                 "name": "forge_app_state",
                 "title": "Fetch Incremental Panel State",
                 "description": "App-only push-grade long-poll incremental state fetch for live subagent trajectory streaming.",
@@ -480,6 +499,8 @@ class CodexForgeMcpServer:
                         "include_runs": {"type": "boolean", "default": False},
                         "lite": {"type": "boolean", "default": False},
                         "strict_panel_scope": {"type": "boolean", "default": True},
+                        "workspace_cwd": {"type": "string"},
+                        "browse_workspace": {"type": "boolean"},
                     },
                 },
                 "_meta": APP_ONLY_META,
@@ -536,6 +557,7 @@ class CodexForgeMcpServer:
                                 "set_config",
                                 "set_plugin_settings",
                                 "focus_run",
+                                "open_run",
                                 "refresh_models",
                                 "refresh_usage",
                                 "approve_request",
@@ -809,6 +831,19 @@ class CodexForgeMcpServer:
                 },
             }
 
+        if name == "forge_app_view_run":
+            filename = str(args["file"]["name"])
+            if not re.fullmatch(r"run-\d{8}-\d{6}-[a-f0-9]{6}\.codexforge", filename):
+                raise ValueError("Invalid Codex Forge session link")
+            rid = Path(filename).stem
+            if not (self.manager.store.run_dir(rid) / filename).is_file():
+                raise ValueError("Unknown Codex Forge session link")
+            focus = self.manager.focus_run(rid, conversation_id=cid)
+            return {
+                "content": [{"type": "text", "text": "Codex Forge"}],
+                "structuredContent": {"view_mode": "panel", "tool": name, **focus},
+            }
+
         if name == "forge_open_panel":
             req_run_id = str(args.get("run_id") or "").strip()
             if req_run_id:
@@ -819,7 +854,8 @@ class CodexForgeMcpServer:
                 since_seq=0,
                 include_runs=True,
                 conversation_id=cid,
-                strict_panel_scope=(not req_run_id and not cid),
+                strict_panel_scope=True,
+                workspace_cwd=_file_uri_to_path(str((meta_ctx or {}).get("workspaceUri") or "")),
             )
             run_meta = state.get("run")
             if run_meta:
@@ -1004,6 +1040,8 @@ class CodexForgeMcpServer:
                 lite=is_lite,
                 conversation_id=cid,
                 strict_panel_scope=strict_scope,
+                workspace_cwd=_file_uri_to_path(str(args.get("workspace_cwd") or "")),
+                browse_workspace=bool(args.get("browse_workspace", False)),
             )
             return {
                 "content": [{"type": "text", "text": "ok"}],
@@ -1066,8 +1104,16 @@ class CodexForgeMcpServer:
                 res = self.manager.update_plugin_settings(
                     subagent_trigger_mode=args.get("subagent_trigger_mode"),
                 )
-            elif act == "focus_run":
-                res = self.manager.focus_run(str(args.get("run_id") or ""), conversation_id=cid)
+            elif act in ("focus_run", "open_run"):
+                rid = str(args.get("run_id") or "")
+                if act == "open_run" and not re.fullmatch(r"run-\d{8}-\d{6}-[a-f0-9]{6}", rid):
+                    raise ValueError("Invalid Codex Forge run ID")
+                res = self.manager.focus_run(rid, conversation_id=cid)
+                if act == "open_run":
+                    link = self.manager.store.run_dir(rid) / f"{rid}.codexforge"
+                    if not link.exists():
+                        link.touch(exist_ok=True)
+                    res["uri"] = link.absolute().as_uri()
             elif act in ("approve_request", "deny_request"):
                 res = self.manager.resolve_approval(
                     approval_id=str(args.get("approval_id") or ""),

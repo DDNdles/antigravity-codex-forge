@@ -654,6 +654,8 @@ class CodexForgeApp {
 
   // Persistent UI state
   private conversationId = "";
+  private hostConversationId = "";
+  private hostWorkspace = "";
   private settingsOpen = false;
   private subagentTriggerMode: SubagentTriggerMode = "auto";
   private lastFocusSeq = 0;
@@ -706,7 +708,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.16" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.17" }, {});
     this.setupSdkHandlers();
   }
 
@@ -772,7 +774,13 @@ class CodexForgeApp {
         this.run = null;
       }
       if (typeof sc.conversation_id === "string" && sc.conversation_id.trim()) {
-        this.conversationId = sc.conversation_id.trim();
+        const resultCid = sc.conversation_id.trim();
+        if (resultCid.startsWith("panel-") && this.hostConversationId) {
+          this.changePanelConversation(this.hostConversationId);
+          void this.pollNow(true, 0);
+          return;
+        }
+        this.conversationId = resultCid;
       }
       if (sc.run && typeof sc.run === "object") {
         this.run = sc.run as RunMeta;
@@ -849,19 +857,31 @@ class CodexForgeApp {
         ctx.chatId ||
         ""
     ).trim();
-    if (hostCid && hostCid !== this.conversationId) {
-      const prevCid = this.conversationId;
-      this.conversationId = hostCid;
-      if (this.mode === "panel" && this.receivedInitialState && prevCid.startsWith("panel-")) {
-        this.resetRunBuffer("");
-        this.run = null;
-        this.runs = [];
-        void this.pollNow(true, 0);
+    const hostWorkspace = ctx.workspaceUri || ctx.workspaceCwd || ctx.workspace_cwd;
+    if (typeof hostWorkspace === "string") this.hostWorkspace = hostWorkspace;
+    if (hostCid && hostCid !== this.hostConversationId) {
+      this.hostConversationId = hostCid;
+      if (hostCid !== this.conversationId) {
+        this.changePanelConversation(hostCid);
+        if (this.mode === "panel" && this.receivedInitialState) void this.pollNow(true, 0);
       }
     }
     if (ctx.containerDimensions?.maxHeight && !this.explicitPanelMode) {
       this.setMode("inline");
     }
+  }
+
+  private changePanelConversation(cid: string): void {
+    this.conversationId = cid;
+    this.resetRunBuffer("");
+    this.run = null;
+    this.runs = [];
+    this.workspaceCwd = "";
+    this.draftCwd = "";
+    this.workWithoutProject = false;
+    this.forceEmptyNewChat = false;
+    this.lastFocusSeq = 0;
+    this.pendingApprovals = [];
   }
 
   private setMode(next: "panel" | "inline"): void {
@@ -1003,6 +1023,9 @@ class CodexForgeApp {
           include_runs: needRuns,
           lite: this.mode === "inline",
           strict_panel_scope: this.mode === "panel",
+          ...(this.hostWorkspace ? { workspace_cwd: this.hostWorkspace } : {}),
+          ...(this.conversationId.startsWith("panel-") && this.draftCwd
+            ? { workspace_cwd: this.draftCwd, browse_workspace: true } : {}),
         },
       });
       if (epoch !== this.pollEpoch) return;
@@ -1026,10 +1049,8 @@ class CodexForgeApp {
     }
     if (Array.isArray(data.runs)) this.runs = data.runs;
     if (Array.isArray(data.projects)) this.antigravityProjects = data.projects;
-    if (typeof data.workspace_cwd === "string" && data.workspace_cwd.trim()) {
+    if (typeof data.workspace_cwd === "string") {
       this.workspaceCwd = data.workspace_cwd.trim();
-    } else if (Array.isArray(data.runs) && data.runs[0]?.cwd && !this.workspaceCwd) {
-      this.workspaceCwd = data.runs[0].cwd;
     }
     if (Array.isArray(data.codex_models)) this.codexModels = data.codex_models;
     if (data.codex_defaults && typeof data.codex_defaults === "object") this.codexDefaults = data.codex_defaults;
@@ -1292,39 +1313,28 @@ class CodexForgeApp {
     const rid = this.activeRunId || this.run?.run_id || "";
     if (!rid) return;
     const isZh = /^zh/i.test(this.hostLocale || "");
-    let panelActive = false;
+    let msg = isZh ? "请从右侧 + 打开 Codex Forge" : "Open Codex Forge from the side pane +";
     try {
-      const [focusResp] = await Promise.all([
-        this.app.callServerTool({
-          name: "forge_app_user_action",
-          arguments: {
-            action: "focus_run",
-            run_id: rid,
-            ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
-          },
-        }),
-        this.app
-          .callServerTool({
-            name: "forge_open_panel",
-            arguments: {
-              run_id: rid,
-              ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
-            },
-          })
-          .catch(() => null),
-      ]);
-      const sc = extractStructured(focusResp);
-      panelActive = Boolean(sc?.panel_active);
+      const target = extractStructured(await this.app.callServerTool({
+        name: "forge_app_user_action",
+        arguments: {
+          action: "open_run",
+          run_id: rid,
+          ...(this.conversationId ? { conversation_id: this.conversationId } : {}),
+        },
+      }));
+      if (target?.uri) {
+        const response = await this.app.request(
+          { method: "com.google.antigravity/toggle-aux-pane",
+            params: { tabType: "fileView", uri: target.uri } } as any,
+          z.object({ isError: z.boolean().optional() }).passthrough(),
+        );
+        if (!response?.isError) return;
+      } else {
+        msg = target?.error || (isZh ? "无法定位会话" : "Session unavailable");
+      }
     } catch {
-      // ignore transient error
     }
-    const msg = panelActive
-      ? isZh
-        ? "已在右侧面板展开"
-        : "Opened in side pane"
-      : isZh
-        ? "已定位 · 点击右侧 + 打开 Codex Forge"
-        : "Focused · Open Codex Forge in side pane";
     this.inlineHintText = msg;
     const el = document.getElementById("ag-inline-hint");
     if (el) el.textContent = msg;
@@ -1724,6 +1734,7 @@ class CodexForgeApp {
         this.addingCustomProject = false;
         this.projectSearchQuery = "";
         this.patchPanelTrajectory();
+        void this.pollNow(true, 0);
         return;
       }
 
@@ -1765,6 +1776,10 @@ class CodexForgeApp {
         this.patchHeader();
         this.patchSessionsPopover();
         if (rid && (rid !== this.activeRunId || this.forceEmptyNewChat)) {
+          const selected = this.runs.find((item) => item.run_id === rid);
+          if (selected && this.conversationId.startsWith("panel-")) {
+            this.changePanelConversation(selected.conversation_id || "");
+          }
           this.switchRun(rid, true);
         }
         return;
@@ -2881,13 +2896,7 @@ class CodexForgeApp {
 
   private getEffectiveDraftCwd(): string {
     if (this.workWithoutProject) return "";
-    return (
-      this.draftCwd ||
-      this.workspaceCwd ||
-      this.antigravityProjects[0]?.cwd ||
-      this.runs[0]?.cwd ||
-      ""
-    ).trim();
+    return (this.draftCwd || this.workspaceCwd).trim();
   }
 
   private getAvailableProjects(): AntigravityProject[] {
@@ -2969,6 +2978,7 @@ class CodexForgeApp {
             this.projectMenuOpen = false;
             this.projectSearchQuery = "";
             this.patchPanelTrajectory();
+            void this.pollNow(true, 0);
           } else if (e.key === "Escape") {
             e.stopPropagation();
             this.addingCustomProject = false;

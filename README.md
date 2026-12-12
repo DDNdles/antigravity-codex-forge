@@ -95,6 +95,7 @@ command -v python >/dev/null 2>&1 || python3 -c 'import pathlib; p = pathlib.Pat
 安装完成后：
 1. 在 Antigravity 的 **插件管理（Plugins）** 中启用 **Codex Forge**（或刷新 MCP 服务器）。
 2. 在对话中直接让 Antigravity 委托任务给 Codex，或点击右侧辅助面板右上角 **`+` → Codex Forge** 打开实时流式面板直接对话。
+3. 在已有对话中手动打开面板会优先恢复该对话绑定的 Codex 会话；点击消息中的 Codex 卡片则直接打开那张卡片对应的会话。若宿主未提供上下文且有多个活动对话，可在空面板选项目后从顶部会话菜单找回历史。
 
 ### 从源码二次开发前端（可选）
 
