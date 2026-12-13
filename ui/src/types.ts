@@ -148,6 +148,7 @@ export interface RunMeta {
   turn_started_at_ms?: number | null;
   plan_steps?: PlanStep[];
   token_usage?: TokenUsage;
+  steer_deliveries?: Record<string, "pending" | "delivered" | "dropped" | string>;
   stages: StageMeta[];
   created_at?: string;
   updated_at?: string;

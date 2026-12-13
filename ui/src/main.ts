@@ -708,7 +708,7 @@ class CodexForgeApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
-    this.app = new App({ name: "Codex Forge", version: "0.1.17" }, {});
+    this.app = new App({ name: "Codex Forge", version: "0.1.18" }, {});
     this.setupSdkHandlers();
   }
 
@@ -3136,14 +3136,29 @@ class CodexForgeApp {
     // 1. Right-aligned User Bubble (compact 2-line prompt preview inside inline card)
     if (turn.prompt && !compactInline) {
       const p = turn.prompt;
-      const sig = `${p.key}`;
+      const isSteer = p.kind === "steer";
+      const steerDelivery = isSteer
+        ? String((p.eventId ? this.run?.steer_deliveries?.[p.eventId] : "") || p.payload?.delivery_status || "")
+        : "";
+      const sig = `${p.key}|${steerDelivery}`;
       if (promptSlot.dataset.sig !== sig) {
         promptSlot.dataset.sig = sig;
-        const isSteer = p.kind === "steer";
         const text = String(isSteer ? p.payload?.message || p.summary : p.payload?.prompt || "").trim();
         const isLong = text.length > 320 || text.split("\n").length > 6;
         const relTime = formatRelativeTime(p.tsMs, this.serverOffsetMs);
-        promptSlot.innerHTML = `<div class="ag-user-turn" data-raw-text="${escapeHtml(text)}"><div class="ag-user-bubble ${isSteer ? "is-steer" : ""} ${isLong ? "is-collapsible" : ""}" ${isLong ? 'data-toggle-prompt="1"' : ""}><div class="ag-user-inner">${isSteer ? `<div class="ag-user-tag">Steer</div>` : ""}<div class="ag-user-text ${isLong ? "is-collapsed" : ""}">${escapeHtml(text)}</div></div></div><div class="ag-user-foot">${relTime ? `<span>${escapeHtml(relTime)}</span>` : ""}<button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy prompt">${icons.copy(12)}</button></div></div>`;
+        let steerTagHtml = "";
+        if (isSteer) {
+          if (steerDelivery === "delivered") {
+            steerTagHtml = `<div class="ag-user-tag">Steer <span class="ag-steer-receipt is-delivered">· Delivered</span></div>`;
+          } else if (steerDelivery === "pending") {
+            steerTagHtml = `<div class="ag-user-tag">Steer <span class="ag-steer-receipt is-pending">· Queued</span></div>`;
+          } else if (steerDelivery === "dropped") {
+            steerTagHtml = `<div class="ag-user-tag">Steer <span class="ag-steer-receipt is-dropped">· Interrupted</span></div>`;
+          } else {
+            steerTagHtml = `<div class="ag-user-tag">Steer</div>`;
+          }
+        }
+        promptSlot.innerHTML = `<div class="ag-user-turn" data-raw-text="${escapeHtml(text)}"><div class="ag-user-bubble ${isSteer ? "is-steer" : ""} ${isLong ? "is-collapsible" : ""}" ${isLong ? 'data-toggle-prompt="1"' : ""}><div class="ag-user-inner">${steerTagHtml}<div class="ag-user-text ${isLong ? "is-collapsed" : ""}">${escapeHtml(text)}</div></div></div><div class="ag-user-foot">${relTime ? `<span>${escapeHtml(relTime)}</span>` : ""}<button type="button" class="ag-msg-action-btn" data-copy-msg="1" title="Copy prompt">${icons.copy(12)}</button></div></div>`;
       }
     } else if (turn.prompt && compactInline) {
       const p = turn.prompt;

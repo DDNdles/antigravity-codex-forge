@@ -1788,6 +1788,168 @@ class CodexForgeTests(unittest.TestCase):
         self.assertTrue(tpath.exists())
         self.assertIn("older version", stale_out)
 
+    def test_v0118_t3code_p0_hardening(self) -> None:
+        from unittest import mock
+        from server.app_server_client import (
+            ACTIVE_WRITER_HINT,
+            AppServerError,
+            CodexAppServerClient,
+            DEFAULT_THREAD_CONFIG,
+            _format_rpc_error_message,
+            extract_stderr_excerpt,
+            sanitize_codex_text,
+        )
+        from server.wait_run import wait_for_run_round
+
+        # 1. Lone surrogate sanitization (preserves normal CJK/emoji, replaces lone surrogates)
+        self.assertEqual(sanitize_codex_text("hello 世界 🚀"), "hello 世界 🚀")
+        self.assertEqual(sanitize_codex_text("bad \ud800 mid \udfff end"), "bad \ufffd mid \ufffd end")
+
+        # 2. Smart stderr excerpt (ANSI strip, skip Rust note, keep exit context)
+        rust_stderr = [
+            "thread 'main' panicked at src/main.rs:42:5:",
+            "\x1b[31mError: failed to open sqlite store\x1b[0m",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        ]
+        excerpt = extract_stderr_excerpt(rust_stderr)
+        self.assertIn("Error: failed to open sqlite store", excerpt)
+        self.assertNotIn("RUST_BACKTRACE", excerpt)
+        self.assertNotIn("\x1b[", excerpt)
+
+        exit_stderr = [
+            "booting wrapper",
+            "fatal: config.toml parse failed",
+            "process exited with code 1",
+        ]
+        exit_excerpt = extract_stderr_excerpt(exit_stderr)
+        self.assertIn("fatal: config.toml parse failed", exit_excerpt)
+        self.assertIn("exited with code 1", exit_excerpt)
+
+        # 3. Active writer conflict formatting
+        writer_msg = _format_rpc_error_message(-32600, "thread thr-1 already has an active writer")
+        self.assertIn(ACTIVE_WRITER_HINT, writer_msg)
+
+        # 4. thread_start passes DEFAULT_THREAD_CONFIG & falls back cleanly on older Codex rejecting config
+        client = CodexAppServerClient()
+        sent_calls: list[tuple[str, dict]] = []
+
+        def _fake_send(method, params=None, timeout=60.0, ensure_init=True):
+            sent_calls.append((method, dict(params or {})))
+            if method == "thread/start" and "config" in (params or {}):
+                raise AppServerError("Invalid request: unknown field `config`", code=-32600)
+            if method == "thread/start":
+                return {"thread": {"id": "thr-fallback"}, "model": "gpt-5.4"}
+            if method == "thread/resume" and len([c for c in sent_calls if c[0] == "thread/resume"]) == 1:
+                raise AppServerError("session thr-arch is archived; run codex unarchive", code=-32600)
+            if method == "thread/unarchive":
+                return {"thread": {"id": "thr-arch"}}
+            if method == "thread/resume":
+                return {"thread": {"id": "thr-arch"}, "model": "gpt-5.4"}
+            return {}
+
+        client.ensure_started = lambda: None  # type: ignore[method-assign]
+        client._send_request = _fake_send  # type: ignore[method-assign]
+        ts_res = client.thread_start(str(self.work_dir))
+        self.assertEqual(ts_res["thread_id"], "thr-fallback")
+        self.assertEqual(sent_calls[0][1].get("config"), DEFAULT_THREAD_CONFIG)
+        self.assertNotIn("config", sent_calls[1][1])
+
+        # 5. thread_resume auto-unarchives archived Codex sessions
+        tr_res = client.thread_resume("thr-arch", cwd=str(self.work_dir))
+        self.assertTrue(tr_res["resumed"])
+        self.assertIn("thread/unarchive", [m for m, _ in sent_calls])
+        client.close()
+
+        # 6. _start_process_locked passes -c thread_unload_delay_secs=0 (opt-out via env var)
+        captured_cmds: list[list[str]] = []
+
+        class _DummyPipe:
+            def write(self, _b): return 0
+            def flush(self): pass
+            def close(self): pass
+            def __iter__(self): return iter(())
+
+        class _DummyProc:
+            stdin = _DummyPipe()
+            stdout = _DummyPipe()
+            stderr = _DummyPipe()
+            def poll(self): return None
+            def terminate(self): pass
+            def wait(self, timeout=None): pass
+            def kill(self): pass
+
+        def _fake_popen(cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            return _DummyProc()
+
+        c2 = CodexAppServerClient(codex_bin="codex.exe")
+        with mock.patch("server.app_server_client.find_codex_executable", return_value="codex.exe"), \
+             mock.patch("server.app_server_client.subprocess.Popen", side_effect=_fake_popen), \
+             mock.patch.object(c2, "_send_request", return_value={}), \
+             mock.patch.object(c2, "_send_notification"):
+            c2._start_process_locked()
+        self.assertIn("thread_unload_delay_secs=0", captured_cmds[-1])
+        c2.close()
+
+        # 7. Steer delivery receipt (pending -> delivered on userMessage clientId) + interrupt cleanup of bg terminals
+        bg_terminated: list[tuple[str, list[str]]] = []
+
+        def _fake_terminate_bg(thread_id: str, extra_process_ids=None) -> int:
+            bg_terminated.append((thread_id, list(extra_process_ids or ())))
+            return max(1, len(bg_terminated[-1][1]))
+
+        self.client.terminate_background_terminals = _fake_terminate_bg  # type: ignore[attr-defined]
+        self.client.turn_delay_sec = 0.8
+        inv = self.manager.invoke_subagent("Long job", cwd=str(self.work_dir), conversation_id="conv-18")
+        rid = inv["run_id"]
+        time.sleep(0.08)
+        tid = self.manager.get_run(rid)["thread_id"]
+        active_tid = self.manager.get_run(rid)["active_turn_id"]
+
+        # Simulate a running unified-exec command with processId
+        self.manager._handle_item_started(
+            rid,
+            "stage-1",
+            1,
+            active_tid,
+            {"item": {"type": "commandExecution", "id": "cmd-bg-1", "command": "npm run dev", "processId": "proc-42"}},
+        )
+
+        # Steer #1 gets delivered via userMessage matching clientId
+        s1 = self.manager.steer(rid, action="steer", message="Focus on tests", conversation_id="conv-18")
+        self.assertTrue(s1["ok"])
+        self.assertEqual(s1["delivery_status"], "pending")
+        s1_client_id = s1["client_id"]
+        self.manager._handle_item_started(
+            rid,
+            "stage-1",
+            1,
+            active_tid,
+            {
+                "item": {
+                    "type": "userMessage",
+                    "id": "um-1",
+                    "clientId": s1_client_id,
+                    "content": [{"type": "text", "text": "Focus on tests"}],
+                }
+            },
+        )
+        deliveries = self.manager.get_run(rid).get("steer_deliveries") or {}
+        self.assertIn("delivered", deliveries.values())
+
+        # Steer #2 stays pending, then interrupt drops it & cleans up background terminal proc-42
+        s2 = self.manager.steer(rid, action="steer", message="Will be dropped", conversation_id="conv-18")
+        self.assertTrue(s2["ok"])
+        int_res = self.manager.steer(rid, action="interrupt", conversation_id="conv-18")
+        self.assertTrue(int_res["ok"])
+        self.assertGreaterEqual(int_res.get("terminated_background_terminals", 0), 1)
+        self.assertTrue(any(tid == t and "proc-42" in pids for t, pids in bg_terminated))
+
+        wait_for_run_round(self.store.data_dir, rid, "stage-1", 1, poll_sec=0.02)
+        final_deliveries = self.manager.get_run(rid).get("steer_deliveries") or {}
+        self.assertIn("delivered", final_deliveries.values())
+        self.assertIn("dropped", final_deliveries.values())
+
 
 if __name__ == "__main__":
     unittest.main()

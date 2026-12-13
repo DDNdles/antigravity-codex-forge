@@ -1343,6 +1343,41 @@ button:focus:not(:focus-visible) {
   margin-bottom: 3px;
 }
 
+.ag-steer-receipt {
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.ag-steer-receipt.is-delivered {
+  color: var(--ag-success, #16a34a);
+}
+
+.ag-steer-receipt.is-pending {
+  color: var(--ag-muted-fg);
+}
+
+.ag-steer-receipt.is-dropped {
+  color: var(--ag-warn, #d97706);
+}
+
+.ag-citation-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin: 0 1px;
+  border-radius: 5px;
+  background: var(--ag-pill-bg, rgba(127, 127, 127, 0.12));
+  font-family: var(--ag-mono);
+  font-size: 0.88em;
+  line-height: 1.45;
+  text-decoration: none;
+  vertical-align: baseline;
+}
+
+a.ag-citation-chip:hover {
+  text-decoration: underline;
+}
+
 /* Native Antigravity long user prompt collapse (max-h-[9em] / ~6 lines + bottom fade; click bubble to expand) */
 .ag-user-text.is-collapsed {
   max-height: 124px;

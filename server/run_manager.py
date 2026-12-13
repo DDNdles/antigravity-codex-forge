@@ -655,6 +655,8 @@ class _ActiveTurnState:
         self.turn_status: str = "inProgress"
         self.receipt: Optional[dict[str, Any]] = None
         self.error_message: Optional[str] = None
+        self.running_command_pids: dict[str, str] = {}
+        self.pending_steers: list[dict[str, str]] = []
         self.cond = threading.Condition()
 
 
@@ -2164,39 +2166,179 @@ class RunManager:
                 turn_state.interrupting = True
             self._cancel_pending_approvals(run_id)
             res = self.client.turn_interrupt(thread_id=thread_id, turn_id=turn_id)
+            terminated_bg = self._cleanup_background_terminals(thread_id, turn_state)
+            interrupt_payload: dict[str, Any] = {
+                "source": source,
+                "message": message,
+                "turn_id": turn_id,
+            }
+            if terminated_bg > 0:
+                interrupt_payload["terminated_background_terminals"] = terminated_bg
             self.store.append_event(
                 run_id,
                 stage_id,
                 round_num,
                 "interrupt",
                 f"Interrupted turn ({source})",
-                {"source": source, "message": message, "turn_id": turn_id},
+                interrupt_payload,
                 turn_id=turn_id,
                 status="completed",
             )
             self.store.update_meta(run_id, lambda m: m.__setitem__("active_focus", "Interrupting turn…"))
-            return {"ok": True, "action": "interrupt", "run_id": run_id, "turn_id": turn_id, "result": res}
+            return {
+                "ok": True,
+                "action": "interrupt",
+                "run_id": run_id,
+                "turn_id": turn_id,
+                "terminated_background_terminals": terminated_bg,
+                "result": res,
+            }
 
-        if not message or not message.strip():
+        clean_msg = (message or "").strip()
+        if not clean_msg:
             return {"ok": False, "action": "steer", "run_id": run_id, "error": "Steer message cannot be empty."}
 
-        res = self.client.turn_steer(
-            thread_id=thread_id,
-            expected_turn_id=turn_id,
-            text=message.strip(),
-        )
-        self.store.append_event(
+        client_id = f"steer-{now_ms()}-{uuid.uuid4().hex[:6]}"
+        pending_entry: dict[str, str] = {
+            "client_id": client_id,
+            "event_id": "",
+            "text": clean_msg,
+            "status": "pending",
+        }
+        if turn_state is not None:
+            with self._lock:
+                turn_state.pending_steers.append(pending_entry)
+
+        try:
+            res = _call_with_supported_kwargs(
+                self.client.turn_steer,
+                thread_id=thread_id,
+                expected_turn_id=turn_id,
+                text=clean_msg,
+                client_user_message_id=client_id,
+            )
+        except Exception:
+            if turn_state is not None:
+                with self._lock:
+                    if pending_entry in turn_state.pending_steers:
+                        turn_state.pending_steers.remove(pending_entry)
+            raise
+
+        with self._lock:
+            initial_delivery = pending_entry.get("status") or "pending"
+        steer_ev = self.store.append_event(
             run_id,
             stage_id,
             round_num,
             "steer",
-            f"Steered Codex ({source}): {message.strip()[:80]}",
-            {"source": source, "message": message.strip(), "turn_id": turn_id},
+            f"Steered Codex ({source}): {clean_msg[:80]}",
+            {
+                "source": source,
+                "message": clean_msg,
+                "turn_id": turn_id,
+                "client_id": client_id,
+                "delivery_status": initial_delivery,
+            },
             turn_id=turn_id,
             status="completed",
         )
-        self.store.update_meta(run_id, lambda m: m.__setitem__("active_focus", "Applying live steer…"))
-        return {"ok": True, "action": "steer", "run_id": run_id, "turn_id": turn_id, "result": res}
+        steer_ev_id = str(steer_ev.get("event_id") or steer_ev.get("id") or "")
+        with self._lock:
+            pending_entry["event_id"] = steer_ev_id
+            effective_delivery = pending_entry.get("status") or "pending"
+            if effective_delivery == "delivered" and turn_state is not None and pending_entry in turn_state.pending_steers:
+                turn_state.pending_steers.remove(pending_entry)
+
+        def _mark_steer_meta(m: dict[str, Any]) -> None:
+            m["active_focus"] = (
+                "Live steer delivered" if effective_delivery == "delivered" else "Applying live steer…"
+            )
+            if steer_ev_id:
+                deliveries = m.get("steer_deliveries")
+                if not isinstance(deliveries, dict):
+                    deliveries = {}
+                    m["steer_deliveries"] = deliveries
+                deliveries[steer_ev_id] = effective_delivery
+
+        self.store.update_meta(run_id, _mark_steer_meta)
+        return {
+            "ok": True,
+            "action": "steer",
+            "run_id": run_id,
+            "turn_id": turn_id,
+            "client_id": client_id,
+            "delivery_status": effective_delivery,
+            "result": res,
+        }
+
+    def _cleanup_background_terminals(
+        self,
+        thread_id: Optional[str],
+        turn_state: Optional[_ActiveTurnState],
+    ) -> int:
+        """Terminate unified-exec commands left alive by Codex after `turn/interrupt`."""
+        extra_pids: list[str] = []
+        if turn_state is not None:
+            with self._lock:
+                extra_pids = list(turn_state.running_command_pids.values())
+                turn_state.running_command_pids.clear()
+        if not thread_id or not hasattr(self.client, "terminate_background_terminals"):
+            return 0
+        try:
+            return int(self.client.terminate_background_terminals(thread_id, extra_process_ids=extra_pids) or 0)
+        except Exception:
+            return 0
+
+    def _confirm_steer_delivery(self, run_id: str, item: dict[str, Any]) -> None:
+        """Mark a pending mid-turn steer as delivered once Codex records its `userMessage` item."""
+        client_id = str(item.get("clientId") or item.get("client_id") or "").strip()
+        text_parts: list[str] = []
+        raw_content = item.get("content")
+        if isinstance(raw_content, list):
+            for part in raw_content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    txt = str(part.get("text") or "").strip()
+                    if txt:
+                        text_parts.append(txt)
+        elif isinstance(item.get("text"), str):
+            txt = item["text"].strip()
+            if txt:
+                text_parts.append(txt)
+        msg_text = "\n".join(text_parts).strip()
+
+        matched_event_id = ""
+        with self._lock:
+            ts = self._active_turns.get(run_id)
+            if ts is None or not ts.pending_steers:
+                return
+            matched_idx = -1
+            if client_id:
+                for idx, entry in enumerate(ts.pending_steers):
+                    if entry.get("client_id") == client_id:
+                        matched_idx = idx
+                        break
+            if matched_idx < 0 and msg_text:
+                for idx, entry in enumerate(ts.pending_steers):
+                    if entry.get("status") != "delivered" and entry.get("text") == msg_text:
+                        matched_idx = idx
+                        break
+            if matched_idx < 0:
+                return
+            entry = ts.pending_steers[matched_idx]
+            entry["status"] = "delivered"
+            matched_event_id = str(entry.get("event_id") or "")
+            if matched_event_id:
+                ts.pending_steers.pop(matched_idx)
+
+        if matched_event_id:
+            def _mark_delivered(m: dict[str, Any]) -> None:
+                deliveries = m.get("steer_deliveries")
+                if not isinstance(deliveries, dict):
+                    deliveries = {}
+                    m["steer_deliveries"] = deliveries
+                deliveries[matched_event_id] = "delivered"
+
+            self.store.update_meta(run_id, _mark_delivered)
 
     def _approve_now(
         self,
@@ -2214,6 +2356,7 @@ class RunManager:
                 self.client.turn_interrupt(thread_id=thread_id, turn_id=turn_id)
             except Exception:
                 pass
+            self._cleanup_background_terminals(thread_id, turn_state)
 
         next_stage_id: Optional[str] = None
 
@@ -3107,6 +3250,7 @@ class RunManager:
         started_ms = int(params.get("startedAtMs") or item.get("startedAtMs") or now_ms())
 
         if itype == "userMessage":
+            self._confirm_steer_delivery(run_id, item)
             return
 
         if itype == "reasoning":
@@ -3143,6 +3287,12 @@ class RunManager:
             cmd = str(item.get("command") or "")
             actions = item.get("commandActions") or []
             verb_kind, summary, focus = _describe_command_item(cmd, actions)
+            proc_id = str(item.get("processId") or item.get("process_id") or "").strip()
+            if proc_id:
+                with self._lock:
+                    ts = self._active_turns.get(run_id)
+                    if ts is not None:
+                        ts.running_command_pids[item_id] = proc_id
             self.store.start_live_item(
                 run_id,
                 stage_id=stage_id,
@@ -3273,6 +3423,7 @@ class RunManager:
         duration_ms = max(0, completed_ms - started_ms)
 
         if itype == "userMessage":
+            self._confirm_steer_delivery(run_id, item)
             return
 
         if itype == "reasoning":
@@ -3328,6 +3479,10 @@ class RunManager:
             return
 
         if itype == "commandExecution":
+            with self._lock:
+                ts = self._active_turns.get(run_id)
+                if ts is not None:
+                    ts.running_command_pids.pop(item_id, None)
             cmd = str(item.get("command") or (live_prev.get("payload", {}).get("command") if live_prev else "") or "")
             actions = item.get("commandActions") or (live_prev.get("payload", {}).get("actions") if live_prev else []) or []
             verb_kind, summary, _ = _describe_command_item(cmd, actions)
@@ -3530,9 +3685,29 @@ class RunManager:
             status="completed" if turn_status == "completed" else turn_status,
         )
 
+        dropped_steer_ids: list[str] = []
+        with self._lock:
+            ts_check = self._active_turns.get(run_id)
+            if ts_check is not None:
+                ts_check.running_command_pids.clear()
+                if turn_status == "interrupted" or ts_check.interrupting:
+                    for entry in ts_check.pending_steers:
+                        ev_id = str(entry.get("event_id") or "")
+                        if ev_id and entry.get("status") != "delivered":
+                            dropped_steer_ids.append(ev_id)
+                ts_check.pending_steers.clear()
+
         def _finalize_meta(m: dict[str, Any]) -> None:
             m["active_turn_id"] = None
             m["turn_started_at_ms"] = None
+            if dropped_steer_ids:
+                deliveries = m.get("steer_deliveries")
+                if not isinstance(deliveries, dict):
+                    deliveries = {}
+                    m["steer_deliveries"] = deliveries
+                for sid in dropped_steer_ids:
+                    if deliveries.get(sid) != "delivered":
+                        deliveries[sid] = "dropped"
             is_review_mode = (m.get("mode") == "review_preset") or len(m.get("stages") or []) > 1
             if is_review_mode:
                 for st in m["stages"]:

@@ -16,16 +16,109 @@ import collections
 import concurrent.futures
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from . import VERSION
 
 _CODEX_EXE_CACHE: dict[str, str] = {}
+
+# Thread-level defaults inspired by T3 Code's battle-tested Codex adapter:
+# - Give cold npx/uvx MCP servers 10s instead of Codex's 1s default startup grace.
+# - Allow tool calls without waiting on detailed reasoning summaries.
+# - Compact long threads asynchronously at step boundaries without unstable warnings.
+DEFAULT_THREAD_CONFIG: dict[str, Any] = {
+    "mcp_optional_startup_grace_ms": 10_000,
+    "features.concurrent_reasoning_summaries": True,
+    "features.async_compaction": True,
+    "suppress_unstable_features_warning": True,
+}
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ERROR_LINE_RE = re.compile(r"^(?:[a-z]*error|fatal)(?: ?\[[^\]]+\])?:\s*\S", re.IGNORECASE)
+_EXIT_SUMMARY_RE = re.compile(r"\b(?:exit status|exit code|exited with code)\s+\d+\.?$", re.IGNORECASE)
+_TRAILING_NOTE_RE = re.compile(r"^note:\s", re.IGNORECASE)
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_ARCHIVED_SESSION_RE = re.compile(r"\bsession\s+\S+\s+is\s+archived\b|\bcodex\s+unarchive\b", re.IGNORECASE)
+_CLOSING_THREAD_RE = re.compile(r"\bthread\s+\S+\s+is\s+closing\b", re.IGNORECASE)
+_CONFIG_REJECT_RE = re.compile(r"unknown\s+field|unknown\s+variant|invalid\s+config|unrecognized|strict.?config", re.IGNORECASE)
+
+ACTIVE_WRITER_HINT = (
+    "This Codex thread is currently open in another Codex client (such as Codex Desktop, "
+    "Codex CLI, or an IDE extension). Codex allows only one active writer per thread at a time. "
+    "Close or switch away from that thread in the other client, then retry."
+)
+
+
+def sanitize_codex_text(text: str) -> str:
+    """Replace lone UTF-16 surrogates so Codex never silently drops/hangs a turn request."""
+    if not text:
+        return ""
+    if not _LONE_SURROGATE_RE.search(text):
+        return text
+    return _LONE_SURROGATE_RE.sub("\ufffd", text)
+
+
+def extract_stderr_excerpt(lines_or_text: Iterable[str] | str, max_chars: int = 512) -> str:
+    """Extract the most actionable error line(s) from a Codex stderr tail (T3 Code pattern)."""
+    raw = lines_or_text if isinstance(lines_or_text, str) else "\n".join(lines_or_text)
+    if not raw:
+        return ""
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw)
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in cleaned.splitlines()]
+    lines = [ln for ln in lines if ln]
+    if not lines:
+        return ""
+
+    error_idx = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        if _ERROR_LINE_RE.match(lines[idx]):
+            error_idx = idx
+            break
+
+    cause_idx = -1
+    for idx in range(len(lines) - 1, -1, -1):
+        if not _TRAILING_NOTE_RE.match(lines[idx]):
+            cause_idx = idx
+            break
+
+    ends_with_note = cause_idx != -1 and cause_idx < len(lines) - 1
+    if error_idx == -1 or _EXIT_SUMMARY_RE.search(lines[-1]):
+        line_idx = cause_idx if ends_with_note else len(lines) - 1
+    else:
+        line_idx = error_idx
+
+    line = lines[line_idx]
+    if _EXIT_SUMMARY_RE.search(line):
+        context_lines = 2
+    elif line_idx == cause_idx and ends_with_note:
+        context_lines = 1
+    else:
+        context_lines = 0
+
+    excerpt = " | ".join(lines[max(0, line_idx - context_lines) : line_idx + 1])
+    if len(excerpt) <= max_chars:
+        return excerpt
+    if excerpt != line:
+        return "…" + excerpt[-(max_chars - 1) :]
+    return excerpt[: max_chars - 1] + "…"
+
+
+def _format_rpc_error_message(code: Optional[int], message: str) -> str:
+    if code == -32600 and "already has an active writer" in (message or "").lower():
+        return f"{ACTIVE_WRITER_HINT} ({message})"
+    return message
+
+
+def _default_thread_config() -> dict[str, Any]:
+    if os.environ.get("CODEX_FORGE_DISABLE_THREAD_CONFIG"):
+        return {}
+    return dict(DEFAULT_THREAD_CONFIG)
 
 
 class AppServerError(RuntimeError):
@@ -137,6 +230,7 @@ class CodexAppServerClient:
         self._next_id = 1
         self._pending: dict[int, concurrent.futures.Future[Any]] = {}
         self._loaded_threads: set[str] = set()
+        self._closing_threads: dict[str, threading.Event] = {}
         self._stderr_tail: collections.deque[str] = collections.deque(maxlen=60)
         self._initialized = False
         self._init_info: dict[str, Any] = {}
@@ -209,6 +303,7 @@ class CodexAppServerClient:
                     pass
 
         self._loaded_threads.clear()
+        self._closing_threads.clear()
         self._initialized = False
         self._stderr_tail.clear()
 
@@ -221,6 +316,9 @@ class CodexAppServerClient:
             # when ~/.codex/config.toml has [windows] sandbox = "elevated" (e.g. from Codex Desktop).
             if not os.environ.get("CODEX_FORGE_ALLOW_WINDOWS_ELEVATED"):
                 cmd.extend(["-c", "windows.sandbox=unelevated"])
+        if not os.environ.get("CODEX_FORGE_DISABLE_THREAD_UNLOAD_DELAY"):
+            # Release per-thread writer locks promptly on unsubscribe so Codex Desktop/CLI don't collide.
+            cmd.extend(["-c", "thread_unload_delay_secs=0"])
         cmd.extend(["app-server", "--stdio"])
 
         self._proc = subprocess.Popen(
@@ -298,7 +396,7 @@ class CodexAppServerClient:
 
     def _fail_pending_requests(self, proc: subprocess.Popen[bytes]) -> None:
         rc = proc.poll()
-        tail = " | ".join(list(self._stderr_tail)[-5:])
+        tail = extract_stderr_excerpt(list(self._stderr_tail))
         err = AppServerError(
             f"codex app-server exited unexpectedly (code={rc}). {tail}".strip()
         )
@@ -308,6 +406,9 @@ class CodexAppServerClient:
             if self._proc is proc:
                 self._initialized = False
                 self._loaded_threads.clear()
+                for ev in self._closing_threads.values():
+                    ev.set()
+                self._closing_threads.clear()
         with self._pending_lock:
             pending_items = list(self._pending.items())
             self._pending.clear()
@@ -336,10 +437,15 @@ class CodexAppServerClient:
                 if "error" in msg and msg["error"] is not None:
                     err_obj = msg["error"]
                     if isinstance(err_obj, dict):
+                        err_code = err_obj.get("code")
+                        err_msg = _format_rpc_error_message(
+                            err_code,
+                            str(err_obj.get("message", "Unknown JSON-RPC error")),
+                        )
                         fut.set_exception(
                             AppServerError(
-                                str(err_obj.get("message", "Unknown JSON-RPC error")),
-                                code=err_obj.get("code"),
+                                err_msg,
+                                code=err_code,
                                 data=err_obj.get("data"),
                             )
                         )
@@ -355,14 +461,23 @@ class CodexAppServerClient:
             return
 
         # 3. Server notification
-        if has_method and self._on_notification is not None:
+        if has_method:
             params = msg.get("params")
             if not isinstance(params, dict):
                 params = {"value": params}
-            try:
-                self._on_notification(msg["method"], params)
-            except Exception as exc:
-                self._stderr_tail.append(f"[notification callback error] {exc}")
+            if msg["method"] == "thread/closed":
+                closed_tid = params.get("threadId")
+                if isinstance(closed_tid, str) and closed_tid:
+                    with self._lock:
+                        self._loaded_threads.discard(closed_tid)
+                        ev = self._closing_threads.pop(closed_tid, None)
+                        if ev is not None:
+                            ev.set()
+            if self._on_notification is not None:
+                try:
+                    self._on_notification(msg["method"], params)
+                except Exception as exc:
+                    self._stderr_tail.append(f"[notification callback error] {exc}")
 
     def _default_server_request_result(self, method: str, params: dict[str, Any]) -> Optional[dict[str, Any]]:
         decision = "accept" if self._auto_approve else "decline"
@@ -502,6 +617,24 @@ class CodexAppServerClient:
     # High-level Codex app-server v2 API
     # ------------------------------------------------------------------
 
+    def _send_thread_rpc(self, method: str, params: dict[str, Any], timeout: float = 60.0) -> Any:
+        """Send thread/start|resume|fork with automatic fallback if an older Codex rejects `config`."""
+        try:
+            return self._send_request(method, params, timeout=timeout)
+        except AppServerError as exc:
+            err_s = str(exc)
+            if (
+                "config" in params
+                and _CONFIG_REJECT_RE.search(err_s)
+                and not _ARCHIVED_SESSION_RE.search(err_s)
+                and not _CLOSING_THREAD_RE.search(err_s)
+                and "already has an active writer" not in err_s.lower()
+            ):
+                fallback = dict(params)
+                fallback.pop("config", None)
+                return self._send_request(method, fallback, timeout=timeout)
+            raise
+
     def thread_start(
         self,
         cwd: str,
@@ -509,6 +642,7 @@ class CodexAppServerClient:
         model: Optional[str] = None,
         approval_policy: str = "never",
         developer_instructions: Optional[str] = None,
+        config: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "cwd": os.path.abspath(cwd),
@@ -516,12 +650,17 @@ class CodexAppServerClient:
             "approvalPolicy": approval_policy,
             "ephemeral": False,
         }
+        merged_cfg = _default_thread_config()
+        if isinstance(config, dict):
+            merged_cfg.update(config)
+        if merged_cfg:
+            params["config"] = merged_cfg
         if model:
             params["model"] = model
         if developer_instructions:
-            params["developerInstructions"] = developer_instructions
+            params["developerInstructions"] = sanitize_codex_text(developer_instructions)
 
-        res = self._send_request("thread/start", params, timeout=60.0)
+        res = self._send_thread_rpc("thread/start", params, timeout=60.0)
         thread_obj = res.get("thread") if isinstance(res, dict) else {}
         thread_id = thread_obj.get("id") if isinstance(thread_obj, dict) else None
         if not thread_id:
@@ -535,6 +674,10 @@ class CodexAppServerClient:
             "raw": res,
         }
 
+    def thread_unarchive(self, thread_id: str) -> dict[str, Any]:
+        res = self._send_request("thread/unarchive", {"threadId": thread_id}, timeout=30.0)
+        return res if isinstance(res, dict) else {"result": res}
+
     def thread_resume(
         self,
         thread_id: str,
@@ -543,6 +686,7 @@ class CodexAppServerClient:
         model: Optional[str] = None,
         approval_policy: str = "never",
         developer_instructions: Optional[str] = None,
+        config: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         self.ensure_started()
         with self._lock:
@@ -554,6 +698,11 @@ class CodexAppServerClient:
             "approvalPolicy": approval_policy,
             "excludeTurns": True,
         }
+        merged_cfg = _default_thread_config()
+        if isinstance(config, dict):
+            merged_cfg.update(config)
+        if merged_cfg:
+            params["config"] = merged_cfg
         if cwd:
             params["cwd"] = os.path.abspath(cwd)
         if sandbox:
@@ -561,9 +710,24 @@ class CodexAppServerClient:
         if model:
             params["model"] = model
         if developer_instructions:
-            params["developerInstructions"] = developer_instructions
+            params["developerInstructions"] = sanitize_codex_text(developer_instructions)
 
-        res = self._send_request("thread/resume", params, timeout=60.0)
+        try:
+            res = self._send_thread_rpc("thread/resume", params, timeout=60.0)
+        except AppServerError as exc:
+            err_msg = str(exc)
+            if _ARCHIVED_SESSION_RE.search(err_msg):
+                self.thread_unarchive(thread_id)
+                res = self._send_thread_rpc("thread/resume", params, timeout=60.0)
+            elif _CLOSING_THREAD_RE.search(err_msg):
+                with self._lock:
+                    ev = self._closing_threads.setdefault(thread_id, threading.Event())
+                ev.wait(timeout=5.0)
+                with self._lock:
+                    self._closing_threads.pop(thread_id, None)
+                res = self._send_thread_rpc("thread/resume", params, timeout=60.0)
+            else:
+                raise
         with self._lock:
             self._loaded_threads.add(thread_id)
         return {
@@ -584,12 +748,18 @@ class CodexAppServerClient:
         developer_instructions: Optional[str] = None,
         last_turn_id: Optional[str] = None,
         ephemeral: bool = False,
+        config: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "threadId": thread_id,
             "approvalPolicy": approval_policy,
             "ephemeral": bool(ephemeral),
         }
+        merged_cfg = _default_thread_config()
+        if isinstance(config, dict):
+            merged_cfg.update(config)
+        if merged_cfg:
+            params["config"] = merged_cfg
         if cwd:
             params["cwd"] = os.path.abspath(cwd)
         if sandbox:
@@ -597,11 +767,11 @@ class CodexAppServerClient:
         if model:
             params["model"] = model
         if developer_instructions:
-            params["developerInstructions"] = developer_instructions
+            params["developerInstructions"] = sanitize_codex_text(developer_instructions)
         if last_turn_id:
             params["lastTurnId"] = last_turn_id
 
-        res = self._send_request("thread/fork", params, timeout=60.0)
+        res = self._send_thread_rpc("thread/fork", params, timeout=60.0)
         thread_obj = res.get("thread") if isinstance(res, dict) else {}
         new_tid = thread_obj.get("id") if isinstance(thread_obj, dict) else None
         if not new_tid:
@@ -618,6 +788,68 @@ class CodexAppServerClient:
         res = self._send_request("thread/compact/start", {"threadId": thread_id}, timeout=60.0)
         return res if isinstance(res, dict) else {"result": res}
 
+    def thread_background_terminals_list(self, thread_id: str) -> list[dict[str, Any]]:
+        """List unified-exec background terminals still alive on a Codex thread."""
+        items: list[dict[str, Any]] = []
+        cursor: Optional[str] = None
+        visited: set[Optional[str]] = set()
+        for _ in range(10):
+            if cursor in visited:
+                break
+            visited.add(cursor)
+            params: dict[str, Any] = {"threadId": thread_id}
+            if cursor is not None:
+                params["cursor"] = cursor
+            res = self._send_request("thread/backgroundTerminals/list", params, timeout=5.0)
+            if not isinstance(res, dict):
+                break
+            page = res.get("data")
+            if isinstance(page, list):
+                items.extend(x for x in page if isinstance(x, dict))
+            next_cursor = res.get("nextCursor")
+            if not next_cursor or not isinstance(next_cursor, str):
+                break
+            cursor = next_cursor
+        return items
+
+    def thread_background_terminals_terminate(self, thread_id: str, process_id: str) -> dict[str, Any]:
+        res = self._send_request(
+            "thread/backgroundTerminals/terminate",
+            {"threadId": thread_id, "processId": process_id},
+            timeout=5.0,
+        )
+        return res if isinstance(res, dict) else {"result": res}
+
+    def terminate_background_terminals(
+        self,
+        thread_id: str,
+        extra_process_ids: Optional[Iterable[str]] = None,
+    ) -> int:
+        """Best-effort cleanup of unified-exec commands left running after `turn/interrupt`."""
+        pids: list[str] = []
+        seen: set[str] = set()
+        for pid in extra_process_ids or ():
+            p = str(pid or "").strip()
+            if p and p not in seen:
+                seen.add(p)
+                pids.append(p)
+        try:
+            for item in self.thread_background_terminals_list(thread_id):
+                p = str(item.get("processId") or item.get("process_id") or item.get("id") or "").strip()
+                if p and p not in seen:
+                    seen.add(p)
+                    pids.append(p)
+        except Exception:
+            pass
+        terminated = 0
+        for pid in pids:
+            try:
+                self.thread_background_terminals_terminate(thread_id, pid)
+                terminated += 1
+            except Exception:
+                pass
+        return terminated
+
     def turn_start(
         self,
         thread_id: str,
@@ -628,8 +860,10 @@ class CodexAppServerClient:
         sandbox: Optional[str] = None,
         approval_policy: str = "never",
         images: Optional[list[str]] = None,
+        client_user_message_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        inputs: list[dict[str, Any]] = [{"type": "text", "text": text, "text_elements": []}]
+        clean_text = sanitize_codex_text(text)
+        inputs: list[dict[str, Any]] = [{"type": "text", "text": clean_text, "text_elements": []}]
         for img in images or []:
             img_s = str(img or "").strip()
             if img_s and os.path.isfile(img_s):
@@ -639,6 +873,8 @@ class CodexAppServerClient:
             "input": inputs,
             "approvalPolicy": approval_policy,
         }
+        if client_user_message_id:
+            params["clientUserMessageId"] = client_user_message_id
         if cwd:
             params["cwd"] = os.path.abspath(cwd)
         if model:
@@ -657,12 +893,21 @@ class CodexAppServerClient:
             "raw": res,
         }
 
-    def turn_steer(self, thread_id: str, expected_turn_id: str, text: str) -> dict[str, Any]:
-        params = {
+    def turn_steer(
+        self,
+        thread_id: str,
+        expected_turn_id: str,
+        text: str,
+        client_user_message_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean_text = sanitize_codex_text(text)
+        params: dict[str, Any] = {
             "threadId": thread_id,
             "expectedTurnId": expected_turn_id,
-            "input": [{"type": "text", "text": text, "text_elements": []}],
+            "input": [{"type": "text", "text": clean_text, "text_elements": []}],
         }
+        if client_user_message_id:
+            params["clientUserMessageId"] = client_user_message_id
         res = self._send_request("turn/steer", params, timeout=30.0)
         return res if isinstance(res, dict) else {"result": res}
 

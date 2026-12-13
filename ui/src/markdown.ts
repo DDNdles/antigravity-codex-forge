@@ -186,6 +186,63 @@ export function highlightCode(raw: string, lang: string): string {
 // Inline Markdown Formatting (supports file:// clickable Antigravity links)
 // ---------------------------------------------------------------------------
 
+function parseCodexDirectiveAttrs(rawAttrs: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s}]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(rawAttrs)) !== null) {
+    attrs[m[1]] = m[2] ?? m[3] ?? m[4] ?? "";
+  }
+  return attrs;
+}
+
+function renderCodexFileCitation(explicitLabel: string | undefined, rawAttrs: string): string | null {
+  const attrs = parseCodexDirectiveAttrs(rawAttrs);
+  const rawPath = (attrs.path || "").trim();
+  if (!rawPath) return null;
+
+  const startNum = /^\d+$/.test((attrs.line_range_start || "").trim())
+    ? Number(attrs.line_range_start.trim())
+    : 0;
+  const endNum = /^\d+$/.test((attrs.line_range_end || "").trim())
+    ? Number(attrs.line_range_end.trim())
+    : 0;
+
+  let displayPath = rawPath;
+  if (/^file:\/\//i.test(rawPath)) {
+    try {
+      displayPath = decodeURIComponent(rawPath.replace(/^file:\/\/\/?/i, ""));
+    } catch {
+      displayPath = rawPath.replace(/^file:\/\/\/?/i, "");
+    }
+  }
+  const normalized = displayPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  const baseName = normalized.slice(normalized.lastIndexOf("/") + 1) || normalized || "File";
+  const lineSuffix =
+    startNum > 0
+      ? endNum > startNum
+        ? `:L${startNum}-L${endNum}`
+        : `:L${startNum}`
+      : "";
+  const label = (explicitLabel || "").trim() || `${baseName}${lineSuffix}`;
+  const title = `${displayPath}${lineSuffix}`;
+
+  let fileUri = "";
+  if (/^file:\/\//i.test(rawPath)) {
+    fileUri = startNum > 0 && !rawPath.includes("#") ? `${rawPath}#L${startNum}` : rawPath;
+  } else if (/^[A-Za-z]:[\\/]/.test(rawPath)) {
+    const fwd = rawPath.replace(/\\/g, "/");
+    fileUri = `file:///${encodeURI(fwd).replace(/#/g, "%23")}${startNum > 0 ? `#L${startNum}` : ""}`;
+  } else if (/^\/(?!\/)/.test(rawPath)) {
+    fileUri = `file://${encodeURI(rawPath).replace(/#/g, "%23")}${startNum > 0 ? `#L${startNum}` : ""}`;
+  }
+
+  if (fileUri) {
+    return `<a class="ag-link ag-file-link ag-citation-chip" href="${escapeHtml(fileUri)}" data-open-file-uri="${escapeHtml(fileUri)}" title="${escapeHtml(title)}">${escapeHtml(label)}</a>`;
+  }
+  return `<span class="ag-citation-chip" title="${escapeHtml(title)}">${escapeHtml(label)}</span>`;
+}
+
 function renderInline(raw: string): string {
   const codeSlots: string[] = [];
   let text = raw.replace(/`([^`\n]+)`/g, (_, code) => {
@@ -193,6 +250,18 @@ function renderInline(raw: string): string {
     codeSlots.push(`<code class="ag-inline-code">${escapeHtml(code)}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
+
+  // Codex native inline file citations: :codex-file-citation{path="..." line_range_start="..."}
+  text = text.replace(
+    /:codex-file-citation(?:\[([^\]]*)\])?\{([^}]+)\}/g,
+    (full, label: string | undefined, attrs: string) => {
+      const html = renderCodexFileCitation(label, attrs);
+      if (!html) return full;
+      const idx = codeSlots.length;
+      codeSlots.push(html);
+      return `\u0000CODE${idx}\u0000`;
+    }
+  );
 
   text = escapeHtml(text);
 
